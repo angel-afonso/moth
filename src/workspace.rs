@@ -39,6 +39,7 @@ use crate::{
 mod actions;
 mod chrome;
 mod close;
+mod git_status;
 mod palette;
 mod pane_view;
 
@@ -46,6 +47,7 @@ pub use self::{actions::init, close::busy_everywhere};
 use self::{
     chrome::{abbreviate_home, short_command},
     close::CloseTarget,
+    git_status::GitPopover,
     palette::Modal,
 };
 
@@ -69,6 +71,11 @@ actions!(
         ToggleCommandPalette,
         SearchHistory,
         SwitchBranch,
+        ToggleGitStatus,
+        GitStatusPrev,
+        GitStatusNext,
+        GitStatusOpen,
+        GitStatusRefresh,
         SelectTheme,
         ConnectToHost,
         Reconnect,
@@ -106,6 +113,8 @@ pub struct OpenFolderInNewTab {
 
 /// Tab bar height; the macOS traffic lights are centered within it.
 pub const TAB_BAR_HEIGHT: Pixels = px(40.);
+/// Bottom status bar height; overlays anchored above it clear this band.
+pub const STATUS_BAR_HEIGHT: Pixels = px(28.);
 
 /// What a window opens with.
 pub enum Start {
@@ -245,6 +254,8 @@ pub struct Workspace {
     should_move: bool,
     shell_name: String,
     modal: Option<Modal>,
+    git_popover: Option<GitPopover>,
+    git_popover_focus: FocusHandle,
     /// A close awaiting confirmation because it would kill processes.
     pending_close: Option<CloseTarget>,
     confirm_focus: FocusHandle,
@@ -265,6 +276,8 @@ impl Workspace {
             should_move: false,
             shell_name,
             modal: None,
+            git_popover: None,
+            git_popover_focus: cx.focus_handle(),
             pending_close: None,
             confirm_focus: cx.focus_handle(),
             next_tab_id: 0,
@@ -274,13 +287,18 @@ impl Workspace {
         let registry = &mut cx.default_global::<Workspaces>().0;
         registry.retain(|workspace| workspace.upgrade().is_some());
         registry.push(me);
-        // Re-read config.json when the app regains focus, in case it was edited.
+        // Re-read config.json and git status when the app regains focus, in case files
+        // changed in another app or editor.
         cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() && config::reload_if_changed(cx) {
-                if let Some(error) = config::error(cx) {
-                    this.command_notice = Some(error.to_string());
+            if window.is_window_active() {
+                if config::reload_if_changed(cx) {
+                    if let Some(error) = config::error(cx) {
+                        this.command_notice = Some(error.to_string());
+                    }
+                    cx.refresh_windows();
                 }
-                cx.refresh_windows();
+                this.refresh_active_git(cx);
+                this.refresh_git_popover(cx);
             }
         })
         .detach();
@@ -477,6 +495,8 @@ impl Workspace {
             && tab.active_pane != id
         {
             tab.active_pane = id;
+            self.clear_git_popover();
+            self.refresh_active_git(cx);
             cx.notify();
         }
     }
@@ -687,7 +707,10 @@ impl Workspace {
         };
         tab.needs_attention = false;
         self.active = ix;
-        tab.view().focus_handle(cx).focus(window, cx);
+        let view = tab.view().clone();
+        self.clear_git_popover();
+        self.refresh_active_git(cx);
+        view.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
@@ -820,6 +843,12 @@ impl Workspace {
         self.active_tab().terminal(cx)
     }
 
+    fn refresh_active_git(&self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            tab.terminal(cx).update(cx, |t, cx| t.refresh_git_now(cx));
+        }
+    }
+
     fn reconnect_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.get(ix) else {
             return;
@@ -887,6 +916,7 @@ impl Render for Workspace {
             .when(!self.tabs.is_empty(), |this| {
                 this.child(self.render_status_bar(cx))
             })
+            .children(self.render_git_popover(cx))
             .children(self.render_modal(cx))
             .children(self.render_close_confirm(cx))
             .into_any_element()

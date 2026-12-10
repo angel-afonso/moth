@@ -240,6 +240,7 @@ pub struct Terminal {
     /// The shell's process, when it runs the zsh integration and so can be woken with
     /// SIGUSR1 to go back into its folder.
     wakeable_pid: Option<u32>,
+    pty_tap: crate::shell::PtyTap,
     _events: Task<()>,
     _watch_cwd: Task<()>,
 }
@@ -262,6 +263,7 @@ pub struct TerminalBuilder {
     events_rx: UnboundedReceiver<AlacEvent>,
     shell_rx: UnboundedReceiver<ShellEvent>,
     wakeable_pid: Option<u32>,
+    pty_tap: crate::shell::PtyTap,
 }
 
 impl TerminalBuilder {
@@ -318,7 +320,8 @@ impl TerminalBuilder {
         let (events_tx, events_rx) = unbounded();
         let (shell_tx, shell_rx) = unbounded();
         let listener = Listener(events_tx);
-        let pty = ShellPty::new(pty, shell_tx, token);
+        let pty_tap = crate::shell::PtyTap::new();
+        let pty = ShellPty::new(pty, shell_tx, token, pty_tap.clone());
         let term = Arc::new(FairMutex::new(Term::new(
             Config {
                 scrolling_history: config
@@ -342,6 +345,7 @@ impl TerminalBuilder {
             events_rx,
             shell_rx,
             wakeable_pid,
+            pty_tap,
         })
     }
 
@@ -412,6 +416,7 @@ impl TerminalBuilder {
             started: Instant::now(),
             exited: None,
             wakeable_pid: self.wakeable_pid,
+            pty_tap: self.pty_tap,
             _events: events,
             _watch_cwd: watch_cwd,
         }
@@ -425,6 +430,16 @@ impl Terminal {
 
     pub fn shell(&self) -> &ShellState {
         &self.shell
+    }
+
+    /// Taps raw PTY output bytes until the returned guard is dropped or the session ends.
+    pub fn tap_pty(&self) -> (crate::shell::PtyTapGuard, UnboundedReceiver<Vec<u8>>) {
+        self.pty_tap.install()
+    }
+
+    /// Clones the raw PTY event-loop sender (used to send Ctrl+C on cancellation).
+    pub fn pty_writer(&self) -> EventLoopSender {
+        self.sender.clone()
     }
 
     /// Whether `cwd` (still the shell's folder) exists, from the periodic check. Going missing
@@ -592,6 +607,7 @@ impl Terminal {
                         });
                     }
                     if let Some(remote) = self.shell.remote.take() {
+                        self.pty_tap.clear();
                         self.ssh_resolve = None;
                         // 255 is ssh's exit code when the connection fails or drops.
                         if exit_code == Some(255) {
@@ -730,6 +746,24 @@ impl Terminal {
         fix
     }
 
+    /// Re-reads git status in the active folder on the background executor.
+    pub fn refresh_git_now(&mut self, cx: &mut Context<Self>) {
+        if self.shell.remote.is_some() {
+            return;
+        }
+        if let Some(cwd) = self.shell.cwd.clone() {
+            self.refresh_git(cwd, cx);
+        }
+    }
+
+    /// Replaces the cached git status (e.g. after the Git Status popover refreshes).
+    pub fn set_git_status(&mut self, status: Option<GitStatus>, cx: &mut Context<Self>) {
+        if self.shell.git != status {
+            self.shell.git = status;
+            cx.emit(TerminalEvent::TitleChanged);
+        }
+    }
+
     fn refresh_git(&mut self, cwd: PathBuf, cx: &mut Context<Self>) {
         let read = cx
             .background_executor()
@@ -737,13 +771,8 @@ impl Terminal {
         // Replacing the task cancels a previous read that hasn't finished yet.
         self.git_refresh = Some(cx.spawn(async move |this, cx| {
             let status = read.await;
-            this.update(cx, |this, cx| {
-                if this.shell.git != status {
-                    this.shell.git = status;
-                    cx.emit(TerminalEvent::TitleChanged);
-                }
-            })
-            .ok();
+            this.update(cx, |this, cx| this.set_git_status(status, cx))
+                .ok();
         }));
     }
 
@@ -943,6 +972,7 @@ impl Terminal {
 
     fn exited(&mut self, status: Option<ExitStatus>, cx: &mut Context<Self>) {
         if self.exited.is_none() {
+            self.pty_tap.clear();
             self.exited = Some(status);
             cx.emit(TerminalEvent::Exited);
             cx.notify();

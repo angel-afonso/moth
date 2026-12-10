@@ -17,16 +17,16 @@ use alacritty_terminal::{
     vte::ansi::{Color as AnsiColor, CursorShape, NamedColor},
 };
 use gpui::{
-    App, BorderStyle, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable,
-    Font, FontStyle, FontWeight, Hsla, InputHandler, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollDelta,
-    ScrollWheelEvent, ShapedLine, StrikethroughStyle, Subscription, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, anchored, canvas, deferred, div, fill,
-    outline, point, prelude::*, px, size, transparent_black,
+    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Entity,
+    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, InputHandler, KeyDownEvent,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ScrollDelta, ScrollWheelEvent, ShapedLine, StrikethroughStyle, Subscription, TextAlign,
+    TextRun, UTF16Selection, UnderlineStyle, Window, actions, anchored, canvas, deferred, div,
+    fill, outline, point, prelude::*, px, relative, size, transparent_black,
 };
 use ui::{
-    Button, ButtonCommon, ButtonSize, ButtonStyle, Clickable, Color, HighlightedLabel, Icon,
-    IconName, IconSize, Label, LabelCommon, LabelSize, TintColor, h_flex, v_flex,
+    Button, ButtonCommon, ButtonSize, ButtonStyle, Clickable, Color, Disableable, HighlightedLabel,
+    Icon, IconName, IconSize, Label, LabelCommon, LabelSize, TintColor, Tooltip, h_flex, v_flex,
 };
 
 use crate::{
@@ -64,7 +64,7 @@ use self::{
     grid_layout::{Overlays, layout_grid},
     input_handler::TerminalInputHandler,
     link_hover::{HoveredLink, LinkTarget, link_at},
-    output_search::{OutputSearch, SearchMatch},
+    output_search::{OutputSearch, SearchMatches},
     pointer::{EditPress, Press},
 };
 
@@ -532,25 +532,31 @@ impl Render for TerminalView {
         let paste_guard = self.render_paste_guard(cx);
         let geometry = self.geometry.clone();
         let font_size = px(cx.global::<FontSize>().0);
-        let search_match = self
+        let search_matches = self
             .search
             .as_ref()
-            .and_then(|search| search.current.clone());
+            .and_then(|search| search.matches.clone());
         let search_bar = self.search.as_ref().map(|search| {
+            let ui = cx.tokens().ui.clone();
+            let count = search.count_label();
+            let has_matches = search.has_matches();
             v_flex()
                 .absolute()
                 .top(px(4.))
                 .right(px(12.))
-                .w(px(360.))
+                .w(px(400.))
+                .max_w(relative(0.94))
                 .p(px(8.))
-                .gap(px(8.))
-                .bg(cx.tokens().ui.surface)
+                .gap(px(6.))
+                .rounded(px(8.))
+                .bg(ui.surface)
                 .border_1()
-                .border_color(cx.tokens().ui.border)
+                .border_color(ui.border_strong)
+                .shadow_lg()
                 .child(
                     h_flex()
                         .w_full()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .child(
                             div()
                                 .flex_1()
@@ -558,18 +564,42 @@ impl Render for TerminalView {
                                 .overflow_hidden()
                                 .child(search.input.clone()),
                         )
-                        .child(Button::new("previous-output-match", "↑").on_click(
-                            cx.listener(|this, _, _, cx| this.find_match(true, false, cx)),
-                        ))
-                        .child(Button::new("next-output-match", "↓").on_click(
-                            cx.listener(|this, _, _, cx| this.find_match(false, false, cx)),
-                        ))
+                        .when_some(count, |el, count| {
+                            el.child(Label::new(count).size(LabelSize::XSmall).color(
+                                if has_matches {
+                                    Color::Muted
+                                } else {
+                                    Color::Placeholder
+                                },
+                            ))
+                        })
+                        .child(
+                            Button::new("previous-output-match", "↑")
+                                .disabled(!has_matches)
+                                .tooltip(Tooltip::text("Previous Match (↑ / ⏎)"))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.step_search(false, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("next-output-match", "↓")
+                                .disabled(!has_matches)
+                                .tooltip(Tooltip::text("Next Match (↓ / ⇧⏎)"))
+                                .on_click(cx.listener(|this, _, _, cx| this.step_search(true, cx))),
+                        )
                         .child(
                             Button::new("close-output-search", "×")
+                                .tooltip(Tooltip::text("Close (Esc)"))
                                 .on_click(cx.listener(|this, _, w, cx| this.close_search(w, cx))),
                         ),
                 )
-                .child(Label::new(search.message.clone()).size(LabelSize::Small))
+                .when(!search.message.is_empty(), |el| {
+                    el.child(
+                        Label::new(search.message.clone())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Placeholder),
+                    )
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -584,7 +614,7 @@ impl Render for TerminalView {
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
                         "escape" => this.close_search(window, cx),
-                        "enter" => this.find_match(event.keystroke.modifiers.shift, false, cx),
+                        "enter" => this.step_search(event.keystroke.modifiers.shift, cx),
                         _ => return,
                     }
                     cx.stop_propagation();
@@ -711,15 +741,19 @@ impl Render for TerminalView {
                             bounds,
                             overlays,
                             font_size,
-                            search_match,
+                            search_matches,
                             window,
                             cx,
                         );
                         geometry.set(Some(layout.geometry));
                         layout
                     },
-                    move |_, layout, window, cx| {
-                        layout.paint(window, cx);
+                    move |bounds, layout, window, cx| {
+                        // Clip grid painting (including scrolled block-art/QR rows) strictly to the
+                        // canvas bounds so output can never draw over the tab bar or padding.
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            layout.paint(window, cx);
+                        });
                         window.handle_input(
                             &focus_handle,
                             TerminalInputHandler {

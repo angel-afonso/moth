@@ -110,7 +110,8 @@ impl AgentPanel {
         let (input, input_changed) = if task == AgentTask::Ask {
             let input = cx.new(|cx| {
                 let mut input =
-                    TextInput::new("Describe a command, like “find files over 100 MB”", cx);
+                    TextInput::new("Describe a command, like “find files over 100 MB”", cx)
+                        .multiline(6);
                 // Words already typed at the prompt are probably the request.
                 let typed = terminal
                     .read(cx)
@@ -289,7 +290,7 @@ impl AgentPanel {
         } else if name.contains("codex") {
             IconName::AiOpenAi
         } else {
-            IconName::Sparkle
+            IconName::Chat
         }
     }
 }

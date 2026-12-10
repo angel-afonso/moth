@@ -72,7 +72,7 @@ The shortcuts below are macOS's. On Linux and Windows, where Ctrl on its own bel
 | → / End · ⌥→ | Accept the gray suggestion (the fix for a failed command, or history) · only its next word |
 | ⌘I | Ask the agent for a command |
 | ⌘⇧I | Ask the agent to fix the last command |
-| ⌘⇧A | Agent mode: the agent works in the current folder |
+| ⌘⇧A | Agent mode: the agent works in the current folder or active SSH session |
 | ⌥← / ⌥→ · ⌥⌫ / ⌥⌦ | Previous / next word · delete the previous / next word (at the prompt) |
 | ⌘← / ⌘→ · ⌘⌫ / ⌘⌦ | Start / end of line · delete to the start / end of the line (at the prompt) |
 | ⇧← / ⇧→ · ⇧⌥← / ⇧⌥→ · ⇧⌘← / ⇧⌘→ | Select by character, word, or to the start / end of the command line |
@@ -205,7 +205,7 @@ When a command asks, ⌘⏎ ("Always allow") runs it and lets commands that star
 
 `allow` runs them without asking, except what comes with a warning; `deny` always asks, with a warning, even if they only read.
 
-The agent is the one from the `agent` setting, and agent mode starts it in its most careful mode (Codex's read-only sandbox, Claude's "Manual"), so anything beyond reading comes to Moth first; the panel shows the mode in use. Each conversation runs its own agent process, with the agent's own model and settings (`agent_options` is for ⌘I), so ⌘I stays quick meanwhile. Unlike ⌘I, the agent sees the files it reads and the output of the commands it runs; what you type is still checked for secrets before it's sent. Agent mode works on this computer's folders, so it's off in SSH sessions.
+The agent is the one from the `agent` setting, and agent mode starts it in its most careful mode (Codex's read-only sandbox, Claude's "Manual"), so anything beyond reading comes to Moth first; the panel shows the mode in use. Each conversation runs its own agent process, with the agent's own model and settings (`agent_options` is for ⌘I), so ⌘I stays quick meanwhile. Unlike ⌘I, the agent sees the files it reads and the output of the commands it runs; what you type (and command output from SSH sessions) is still checked for secrets before it's sent. In SSH sessions, Moth attaches a built-in MCP bridge (`moth_ssh`) so the agent runs commands directly inside the active SSH terminal with the same approval rules (and on production hosts, every command asks before running).
 
 ## Links
 
@@ -389,7 +389,7 @@ The icon artwork is `assets/branding/moth-terminal-transparent.png`. The macOS s
 - `src/fixes.rs`: fixes for a failed command found on the machine (the tool's own suggestion, typos of commands, folders and branches).
 - `src/agent.rs`: the ACP client: finds and launches the agent, builds the prompts, reads the answer.
 - `src/agent_panel.rs`: the agent's panel at the prompt (⌘I, ⌘⇧I).
-- `src/agent_mode.rs`: agent mode (⌘⇧A): the conversation with the agent, its tool calls and permission requests. In `src/agent_mode/`: `policy.rs` (which commands run without asking) and `panel.rs` (the panel beside the terminal).
+- `src/agent_mode.rs`: agent mode (⌘⇧A): the conversation with the agent, its tool calls and permission requests. In `src/agent_mode/`: `policy.rs` (which commands run without asking), `ssh_bridge.rs` (MCP stdio bridge and live SSH PTY command execution) and `panel.rs` (the panel beside the terminal).
 - `src/redact.rs`: takes secrets out of what's sent to the agent.
 - `src/mouse.rs`: mouse reporting to programs that request it (SGR and X10).
 - `src/links.rs`: URLs and paths with line and column in the output, allowed schemes.

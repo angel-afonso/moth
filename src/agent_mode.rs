@@ -9,6 +9,7 @@
 
 pub mod panel;
 pub mod policy;
+pub mod ssh_bridge;
 
 use std::{path::PathBuf, thread};
 
@@ -18,12 +19,12 @@ use agent_client_protocol::{
         ProtocolVersion,
         v1::{
             CancelNotification, ContentBlock, ContentChunk, Implementation, InitializeRequest,
-            PermissionOption, PermissionOptionId, RequestPermissionOutcome,
-            RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-            SessionConfigOption, SessionConfigOptionCategory, SessionConfigOptionValue, SessionId,
-            SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-            SetSessionModeRequest, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
-            ToolCallUpdate, ToolKind,
+            McpServer, NewSessionRequest, PermissionOption, PermissionOptionId,
+            RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+            SelectedPermissionOutcome, SessionConfigOption, SessionConfigOptionCategory,
+            SessionConfigOptionValue, SessionId, SessionModeState, SessionNotification,
+            SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
+            ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
         },
     },
     util::MatchDispatch,
@@ -50,6 +51,8 @@ pub enum Event {
     Tool(ToolUpdate),
     /// The agent wants to do something: answer through `reply`.
     Permission(Permission),
+    /// The agent called `moth_ssh`'s `ssh_run` tool to run a command in the active SSH session.
+    SshExec(ssh_bridge::SshExecRequest),
     /// The turn is over: `Err` says why it ended early.
     TurnEnded(Result<(), String>),
     /// The agent's process is gone; nothing more will come.
@@ -128,10 +131,24 @@ impl ToolUpdate {
     }
 
     fn read_input(&mut self, input: Option<&serde_json::Value>) {
-        if let Some(command) = input
-            .and_then(|input| input.get("command"))
+        let Some(input) = input else {
+            return;
+        };
+        let command = input
+            .get("command")
             .and_then(command_text)
-        {
+            .or_else(|| {
+                input
+                    .get("arguments")
+                    .and_then(|args| args.get("command"))
+                    .and_then(command_text)
+            })
+            .or_else(|| {
+                let raw = input.get("arguments")?.as_str()?;
+                let parsed: serde_json::Value = serde_json::from_str(raw).ok()?;
+                parsed.get("command").and_then(command_text)
+            });
+        if let Some(command) = command {
             self.command = Some(command);
         }
     }
@@ -276,6 +293,7 @@ fn count_changes(old: &str, new: &str) -> (usize, usize) {
 /// A conversation: dropping it stops the agent.
 pub struct Conversation {
     turns: UnboundedSender<Turn>,
+    _ssh_bridge: Option<ssh_bridge::SshBridgeServer>,
 }
 
 struct Turn {
@@ -297,15 +315,73 @@ impl Conversation {
         search_path: String,
         cwd: PathBuf,
     ) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
+        Self::start_with_mcp(command, search_path, cwd, Vec::new(), None)
+    }
+
+    /// Starts `command` for an SSH session: the ACP session runs in an empty scratch folder
+    /// with Moth's `moth_ssh` MCP server attached so tool calls execute in the live SSH PTY.
+    pub fn start_ssh(
+        command: &AgentCommand,
+        search_path: String,
+        cwd: PathBuf,
+        host: &str,
+    ) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
+        let (events, events_rx) = unbounded();
+        let bridge = ssh_bridge::SshBridgeServer::start(events.clone())?;
+        let mcp_server = bridge.mcp_server(host)?;
+        let (turns, turns_rx) = unbounded();
+        let command = agent::quiet(command);
+        let mcp_servers = vec![mcp_server];
+        thread::Builder::new()
+            .name("agent-mode".into())
+            .spawn(move || {
+                futures::executor::block_on(run(
+                    command,
+                    search_path,
+                    cwd,
+                    mcp_servers,
+                    turns_rx,
+                    events,
+                ))
+            })?;
+        Ok((
+            Self {
+                turns,
+                _ssh_bridge: Some(bridge),
+            },
+            events_rx,
+        ))
+    }
+
+    fn start_with_mcp(
+        command: &AgentCommand,
+        search_path: String,
+        cwd: PathBuf,
+        mcp_servers: Vec<McpServer>,
+        ssh_bridge: Option<ssh_bridge::SshBridgeServer>,
+    ) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
         let (turns, turns_rx) = unbounded();
         let (events, events_rx) = unbounded();
         let command = agent::quiet(command);
         thread::Builder::new()
             .name("agent-mode".into())
             .spawn(move || {
-                futures::executor::block_on(run(command, search_path, cwd, turns_rx, events))
+                futures::executor::block_on(run(
+                    command,
+                    search_path,
+                    cwd,
+                    mcp_servers,
+                    turns_rx,
+                    events,
+                ))
             })?;
-        Ok((Self { turns }, events_rx))
+        Ok((
+            Self {
+                turns,
+                _ssh_bridge: ssh_bridge,
+            },
+            events_rx,
+        ))
     }
 
     /// Sends what the user wrote; `None` if the agent is gone.
@@ -320,6 +396,7 @@ async fn run(
     command: AgentCommand,
     search_path: String,
     cwd: PathBuf,
+    mcp_servers: Vec<McpServer>,
     mut turns: UnboundedReceiver<Turn>,
     events: UnboundedSender<Event>,
 ) {
@@ -344,8 +421,9 @@ async fn run(
                     )
                     .block_task()
                     .await?;
+                let request = NewSessionRequest::new(&cwd).mcp_servers(mcp_servers.clone());
                 connection
-                    .build_session(&cwd)
+                    .build_session_from(request)
                     .block_task()
                     .run_until(async |mut session| {
                         let session_id = session.session_id().clone();
@@ -621,6 +699,16 @@ mod tests {
                 added: 2,
                 removed: 0
             }]
+        );
+
+        let mcp: ToolCall = serde_json::from_str(
+            r#"{"toolCallId":"m1","title":"moth_ssh/ssh_run","kind":"other","status":"in_progress","rawInput":{"arguments":{"command":"systemctl status rabbitmq-server"}}}"#,
+        )
+        .unwrap();
+        let mcp = ToolUpdate::from_call(&mcp);
+        assert_eq!(
+            mcp.command.as_deref(),
+            Some("systemctl status rabbitmq-server")
         );
     }
 }

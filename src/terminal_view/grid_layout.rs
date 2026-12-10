@@ -232,7 +232,7 @@ pub(super) fn layout_grid(
     bounds: Bounds<Pixels>,
     overlays: Overlays,
     font_size: Pixels,
-    search_match: Option<SearchMatch>,
+    search_matches: Option<SearchMatches>,
     window: &mut Window,
     cx: &mut App,
 ) -> GridLayout {
@@ -306,7 +306,12 @@ pub(super) fn layout_grid(
     let display_offset = content.display_offset as i32;
     let background = tokens.terminal.background;
     let selection = content.selection;
-    let search_match = search_match.and_then(|found| found.resolve(&term));
+    let visible_top = Line(-display_offset);
+    let visible_bottom = visible_top + (lines as i32 - 1);
+    let (visible_searches, active_search) = search_matches
+        .as_ref()
+        .map(|matches| matches.resolve_visible(&term, visible_top, visible_bottom))
+        .unwrap_or_default();
 
     // Cells of the line being edited → token kind. Only if the grid matches what zsh
     // reported; otherwise (e.g. during an intermediate frame) nothing is colored.
@@ -401,12 +406,17 @@ pub(super) fn layout_grid(
         if !default_bg {
             backgrounds.push(fill(cell_box(line, column, width), bg));
         }
-        // The ⌘F match in yellow, so it isn't confused with the selection.
-        let highlight = if search_match
+        // ⌘F highlights: active match bright yellow, other visible matches subtly shaded.
+        let highlight = if active_search
             .as_ref()
             .is_some_and(|range| range.contains(&indexed.point))
         {
-            Some(tint(tokens.terminal.ansi.yellow, 0.45))
+            Some(tint(tokens.terminal.ansi.yellow, 0.55))
+        } else if visible_searches
+            .iter()
+            .any(|range| range.contains(&indexed.point))
+        {
+            Some(tint(tokens.terminal.ansi.yellow, 0.22))
         } else if selection.is_some_and(|range| range.contains(indexed.point))
             || selected_edit_cells.contains(&(indexed.point.line.0, indexed.point.column.0))
         {

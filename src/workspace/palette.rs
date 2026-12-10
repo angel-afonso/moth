@@ -37,6 +37,7 @@ impl Workspace {
             self.dismiss_modal(window, cx);
             return;
         }
+        self.clear_git_popover();
         let picker = cx.new(|cx| Picker::new(items, config, cx));
         let subscription = cx.subscribe_in(&picker, window, Self::on_picker_event);
         picker.focus_handle(cx).focus(window, cx);
@@ -47,6 +48,14 @@ impl Workspace {
             _subscription: subscription,
         });
         cx.notify();
+    }
+
+    pub(super) fn clear_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some(modal) = self.modal.take()
+            && let Some(previous) = modal.restore_theme
+        {
+            theme::apply(previous, cx);
+        }
     }
 
     fn dismiss_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -123,7 +132,7 @@ impl Workspace {
     pub(super) fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let terminal = self.active_terminal(cx);
         let shell = terminal.read(cx).shell();
-        let has_git = shell.git.is_some();
+        let has_git = shell.git.is_some() && shell.remote.is_none();
         let cwd = shell.cwd.clone();
 
         let mut items = vec![
@@ -160,6 +169,14 @@ impl Workspace {
             );
         }
         if has_git {
+            items.push(
+                PickerItem::new(
+                    "Actions",
+                    "Git Status",
+                    PickerAction::Dispatch(Box::new(ToggleGitStatus)),
+                )
+                .icon(IconName::Diff),
+            );
             items.push(
                 PickerItem::new(
                     "Actions",
@@ -211,21 +228,21 @@ impl Workspace {
                 "Ask Agent for a Command…",
                 PickerAction::Dispatch(Box::new(terminal_view::AskAgent)),
             )
-            .icon(IconName::Sparkle)
+            .icon(IconName::Chat)
             .shortcut(terminal_view::AskAgent),
             PickerItem::new(
                 "Actions",
                 "Fix Last Command with Agent",
                 PickerAction::Dispatch(Box::new(terminal_view::FixWithAgent)),
             )
-            .icon(IconName::Sparkle)
+            .icon(IconName::ToolHammer)
             .shortcut(terminal_view::FixWithAgent),
             PickerItem::new(
                 "Actions",
                 "Agent Mode",
                 PickerAction::Dispatch(Box::new(terminal_view::ToggleAgentMode)),
             )
-            .icon(IconName::Sparkle)
+            .icon(IconName::ToolTerminal)
             .shortcut(terminal_view::ToggleAgentMode),
             PickerItem::new(
                 "Actions",
@@ -274,7 +291,7 @@ impl Workspace {
                 "Change Theme…",
                 PickerAction::Dispatch(Box::new(SelectTheme)),
             )
-            .icon(IconName::Sparkle),
+            .icon(IconName::Eye),
             PickerItem::new(
                 "Actions",
                 "Open Settings (font, editor, scrollback)",
@@ -536,7 +553,7 @@ impl Workspace {
                         .icon(if t.name == current {
                             IconName::Check
                         } else {
-                            IconName::Sparkle
+                            IconName::Eye
                         })
                         .detail(appearance);
                 if t.name == current {

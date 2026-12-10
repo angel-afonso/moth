@@ -90,6 +90,7 @@ impl Workspace {
             self.pending_close = None;
             return true;
         }
+        self.clear_git_popover();
         self.pending_close = Some(target);
         self.confirm_focus.focus(window, cx);
         cx.notify();

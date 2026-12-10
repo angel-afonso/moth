@@ -42,6 +42,13 @@ use gpui::{App, Menu, MenuItem};
 use crate::assets::Assets;
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--ssh-mcp-bridge")
+    {
+        agent_mode::ssh_bridge::run_stdio_bridge();
+        return;
+    }
     gpui_platform::application()
         .with_assets(Assets)
         .run(|cx: &mut App| {
