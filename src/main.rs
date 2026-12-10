@@ -42,6 +42,13 @@ use gpui::{App, Menu, MenuItem};
 use crate::assets::Assets;
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--ssh-mcp-bridge")
+    {
+        agent_mode::ssh_bridge::run_stdio_bridge();
+        return;
+    }
     gpui_platform::application()
         .with_assets(Assets)
         .run(|cx: &mut App| {
@@ -98,8 +105,13 @@ fn menus() -> Vec<Menu> {
         Menu {
             name: "Edit".into(),
             items: vec![
+                MenuItem::action("Undo", view::Undo),
+                MenuItem::action("Redo", view::Redo),
+                MenuItem::separator(),
+                MenuItem::action("Cut", view::Cut),
                 MenuItem::action("Copy", view::Copy),
                 MenuItem::action("Paste", view::Paste),
+                MenuItem::action("Select All", view::SelectAll),
                 MenuItem::action("Copy Command Output", view::CopyCommandOutput),
                 MenuItem::separator(),
                 MenuItem::action("Ask Agent…", view::AskAgent),

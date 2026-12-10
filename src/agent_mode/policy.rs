@@ -522,7 +522,51 @@ fn read_only(words: &[String]) -> bool {
         | "comm" | "cmp" | "diff" | "expand" | "unexpand" | "tac" | "strings" | "hexdump"
         | "od" | "md5" | "md5sum" | "shasum" | "sha1sum" | "sha256sum" | "sha512sum" | "cksum"
         | "b2sum" | "jq" | "grep" | "egrep" | "fgrep" | "ps" | "lsof" | "cd" | "locale"
-        | "sw_vers" | "arch" | "nproc" | "cal" => true,
+        | "sw_vers" | "arch" | "nproc" | "cal" | "free" | "lsblk" | "lscpu" => true,
+        "getent" => !args
+            .iter()
+            .any(|arg| matches!(arg.as_str(), "shadow" | "gshadow")),
+        "ss" => {
+            !has(&["-K", "--kill"])
+                && !args
+                    .iter()
+                    .any(|arg| arg.starts_with('-') && !arg.starts_with("--") && arg.contains('K'))
+        }
+        "systemctl" => {
+            !has(&["-f", "--follow"])
+                && args
+                    .iter()
+                    .find(|arg| !arg.starts_with('-'))
+                    .is_some_and(|sub| {
+                        matches!(
+                            sub.as_str(),
+                            "status"
+                                | "is-active"
+                                | "is-enabled"
+                                | "is-failed"
+                                | "list-units"
+                                | "list-unit-files"
+                                | "list-timers"
+                                | "list-sockets"
+                                | "cat"
+                                | "show"
+                        )
+                    })
+        }
+        "journalctl" => !has(&[
+            "-f",
+            "--follow",
+            "--flush",
+            "--rotate",
+            "--vacuum-size",
+            "--vacuum-time",
+            "--vacuum-files",
+            "--relinquish-var",
+            "--smart-relinquish-var",
+            "--sync",
+            "--setup-keys",
+            "--update-catalog",
+        ]),
         "tail" => !has(&["-f", "-F", "--follow"]),
         "file" => !has(&["-C", "--compile"]),
         "date" => args
@@ -711,6 +755,11 @@ mod tests {
             "cargo --version",
             "date +%Y-%m-%d",
             "echo \"a; b && c\"",
+            "free -h",
+            "ss -tulpn",
+            "getent passwd deployer",
+            "systemctl status rabbitmq-server --no-pager",
+            "journalctl -u rabbitmq-server -n 50 --no-pager",
         ] {
             assert_eq!(verdict(command), Verdict::Run, "{command}");
         }
@@ -725,6 +774,11 @@ mod tests {
             "touch notes.txt",
             "mv a b",
             "cp a b",
+            "useradd -m deployer",
+            "systemctl restart rabbitmq-server",
+            "journalctl -f -u rabbitmq-server",
+            "ss -K dst 10.0.0.1",
+            "getent shadow",
             "sed -i '' 's/a/b/' file",
             "echo hi > hello.txt",
             "echo hi >> hello.txt",

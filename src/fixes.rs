@@ -56,12 +56,92 @@ pub fn suggest(failure: &Failure, cx: &Context) -> Option<Fix> {
     if !failure.worth_fixing() {
         return None;
     }
-    let fix = printed_command(failure)
+    let fix = piped_script_terminal(failure)
+        .or_else(|| printed_command(failure))
         .or_else(|| meant_word(failure))
         .or_else(|| unknown_command(failure, cx))
         .or_else(|| missing_folder(failure, cx))
         .or_else(|| missing_branch(failure, cx))?;
     (fix.command.trim() != failure.command.trim()).then_some(fix)
+}
+
+fn piped_script_terminal(failure: &Failure) -> Option<Fix> {
+    let output = failure.output.to_ascii_lowercase();
+    if ![
+        "stdin is not a terminal",
+        "standard input is not a terminal",
+        "input device is not a tty",
+    ]
+    .iter()
+    .any(|message| output.contains(message))
+    {
+        return None;
+    }
+    let (producer, shell) = script_pipeline(&failure.command)?;
+    Some(Fix {
+        command: format!(
+            "(moth_script=$(mktemp) || exit; trap 'rm -f -- \"$moth_script\"' EXIT; {producer} > \"$moth_script\" && {shell} \"$moth_script\" </dev/tty)"
+        ),
+        reason: "Rerun script from a temporary file with terminal input".into(),
+    })
+}
+
+/// Only a single pipe between simple commands; substitutions, redirects and shell lists
+/// need a full shell parser before they can be moved into the temporary-file wrapper.
+fn script_pipeline(command: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut pipe = None;
+    for (index, ch) in command.char_indices() {
+        if ch.is_control() && ch != '\t' {
+            return None;
+        }
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if quote == Some('\'') {
+            if ch == '\'' {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(ch, '$' | '`') {
+            return None;
+        }
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '|' if pipe.is_none() => pipe = Some(index),
+            '|' | '&' | ';' | '<' | '>' | '(' | ')' | '{' | '}' | '#' => return None,
+            _ => {}
+        }
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    let (producer, rest) = command.split_at(pipe?);
+    let producer = producer.trim();
+    let shell = rest[1..].trim();
+    let source = producer.split_whitespace().next()?.rsplit('/').next()?;
+    if !matches!(source, "curl" | "wget" | "cat")
+        || !matches!(
+            shell,
+            "sh" | "bash" | "zsh" | "/bin/sh" | "/bin/bash" | "/bin/zsh"
+        )
+    {
+        return None;
+    }
+    Some((producer, shell))
 }
 
 /// Output lines without git's `hint:` prefix.
@@ -395,6 +475,66 @@ mod tests {
         // Placeholders aren't a command to run.
         let output = "If you wish to set tracking information for this branch you can do so with:\n\n    git branch --set-upstream-to=origin/<branch> feat\n";
         assert_eq!(fix(&failure("git pull", 1, output)), None);
+    }
+
+    #[test]
+    fn offers_terminal_input_for_piped_scripts() {
+        for (producer, shell) in [
+            ("curl -fsSL https://example.com/install.sh", "sh"),
+            (r"curl -fsSL https\://example.com/install.sh", "bash"),
+            ("wget -qO- 'https://example.com/install?a=1&b=2'", "/bin/sh"),
+            ("cat 'setup | local.sh'", "zsh"),
+        ] {
+            for error in [
+                "Error: stdin is not a terminal",
+                "the input device is not a TTY",
+            ] {
+                let command = format!("{producer} | {shell}");
+                assert_eq!(
+                    fix(&failure(&command, 1, error)),
+                    Some(format!(
+                        "(moth_script=$(mktemp) || exit; trap 'rm -f -- \"$moth_script\"' EXIT; {producer} > \"$moth_script\" && {shell} \"$moth_script\" </dev/tty)"
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn leaves_ambiguous_terminal_failures_alone() {
+        for command in [
+            "app",
+            "cat data | app",
+            "curl url | sh -s -- --flag",
+            "curl url | sh && echo done",
+            "curl url | sh | cat",
+            "curl url || sh",
+            "curl url | sh &",
+            "curl url > file | sh",
+            "curl $(get_url) | sh",
+            "curl \"$(get_url)\" | sh",
+            "curl `get_url` | sh",
+            "curl $URL | sh",
+            "curl 'unterminated | sh",
+            "curl url # comment | sh",
+            "curl url\n| sh",
+            "curl url | sh\\",
+            "eval curl url | sh",
+        ] {
+            assert_eq!(
+                fix(&failure(command, 1, "stdin is not a terminal")),
+                None,
+                "{command}"
+            );
+        }
+        let command = "curl url | sh";
+        assert_eq!(fix(&failure(command, 1, "connection failed")), None);
+        for code in [0, 130] {
+            assert_eq!(
+                fix(&failure(command, code, "stdin is not a terminal")),
+                None
+            );
+        }
     }
 
     #[test]

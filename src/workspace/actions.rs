@@ -65,6 +65,10 @@ pub fn init(cx: &mut App) {
             shortcuts::bind("cmd-q", Quit, None),
             shortcuts::bind("cmd-v", terminal_view::Paste, Some("Terminal")),
             shortcuts::bind("cmd-c", terminal_view::Copy, Some("Terminal")),
+            shortcuts::bind("cmd-x", terminal_view::Cut, Some("Terminal")),
+            shortcuts::bind("cmd-a", terminal_view::SelectAll, Some("Terminal")),
+            shortcuts::bind("cmd-z", terminal_view::Undo, Some("Terminal")),
+            shortcuts::bind("cmd-shift-z", terminal_view::Redo, Some("Terminal")),
             shortcuts::bind("cmd-shift-p", ToggleCommandPalette, None),
             shortcuts::bind("cmd-k", ToggleCommandPalette, None),
             shortcuts::bind("cmd-r", SearchHistory, None),
@@ -72,6 +76,14 @@ pub fn init(cx: &mut App) {
             shortcuts::bind("cmd-shift-r", Reconnect, None),
             shortcuts::bind("enter", menu::Confirm, Some("ConfirmDialog")),
             shortcuts::bind("escape", menu::Cancel, Some("ConfirmDialog")),
+            shortcuts::bind("escape", menu::Cancel, Some("GitStatusPopover")),
+            shortcuts::bind("up", GitStatusPrev, Some("GitStatusPopover")),
+            shortcuts::bind("shift-tab", GitStatusPrev, Some("GitStatusPopover")),
+            shortcuts::bind("down", GitStatusNext, Some("GitStatusPopover")),
+            shortcuts::bind("tab", GitStatusNext, Some("GitStatusPopover")),
+            shortcuts::bind("enter", GitStatusOpen, Some("GitStatusPopover")),
+            shortcuts::bind("space", GitStatusOpen, Some("GitStatusPopover")),
+            shortcuts::bind("r", GitStatusRefresh, Some("GitStatusPopover")),
         ]
         .into_iter()
         .flatten(),
@@ -161,6 +173,9 @@ impl Workspace {
             }))
             .on_action(cx.listener(|this, _: &SearchHistory, w, cx| this.search_history(w, cx)))
             .on_action(cx.listener(|this, _: &SwitchBranch, w, cx| this.switch_branch(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleGitStatus, w, cx| this.toggle_git_status(w, cx)),
+            )
             .on_action(cx.listener(|this, _: &SelectTheme, w, cx| this.select_theme(w, cx)))
             .on_action(cx.listener(|this, _: &ClearScreen, _, cx| {
                 this.active_terminal(cx).update(cx, |t, cx| t.clear(cx))

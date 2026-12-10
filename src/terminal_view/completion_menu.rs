@@ -67,6 +67,7 @@ impl TerminalView {
         let Some(line) = self.terminal.read(cx).shell().line.clone() else {
             return;
         };
+        self.clear_edit_selection();
         let cursor = line
             .buffer
             .char_indices()

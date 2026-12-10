@@ -45,11 +45,11 @@ impl InputHandler for TerminalInputHandler {
         _: &mut Window,
         cx: &mut App,
     ) {
-        let bytes = text.as_bytes().to_vec();
+        let text = text.to_string();
         self.view.update(cx, |view, cx| {
             view.marked_text = None;
             view.selected_block = None;
-            view.terminal.update(cx, |t, cx| t.input(bytes, cx));
+            view.insert_or_replace_input(&text, cx);
             cx.notify();
         });
     }
@@ -64,6 +64,10 @@ impl InputHandler for TerminalInputHandler {
     ) {
         let text = (!new_text.is_empty()).then(|| new_text.to_string());
         self.view.update(cx, |view, cx| {
+            view.pending_cursor = None;
+            if let Some(sel) = view.take_active_line_selection(cx) {
+                view.replace_edit_range(sel.range(), "", cx);
+            }
             view.marked_text = text;
             cx.notify();
         });

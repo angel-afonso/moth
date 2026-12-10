@@ -5,14 +5,17 @@ use std::{
     collections::HashMap,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use alacritty_terminal::{
     event::{OnResize, WindowSize},
     tty::{ChildEvent, EventedPty, EventedReadWrite, Pty},
 };
-use futures::channel::mpsc::UnboundedSender;
+use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{App, Global};
 use polling::{Event, PollMode, Poller};
 
@@ -69,7 +72,7 @@ pub fn integration_env(program: &str) -> Option<HashMap<String, String>> {
 
 /// 128 random bits as hex. `RandomState` is seeded from the system's random source, so its
 /// hashes can't be predicted by a program that only sees the tab's output.
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     use std::hash::{BuildHasher, Hasher, RandomState};
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -351,11 +354,96 @@ fn percent_decode(text: &str) -> String {
 // ---------------------------------------------------------------------------------------
 // Scanning PTY
 
+struct TapSlot {
+    generation: u64,
+    sender: Option<UnboundedSender<Vec<u8>>>,
+}
+
+/// Optional byte tap on raw PTY output, used by agent mode when running commands in a live
+/// SSH session. Inactive reads only check an atomic flag.
+#[derive(Clone)]
+pub struct PtyTap {
+    active: Arc<AtomicBool>,
+    slot: Arc<Mutex<TapSlot>>,
+}
+
+impl Default for PtyTap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PtyTap {
+    pub fn new() -> Self {
+        Self {
+            active: Arc::new(AtomicBool::new(false)),
+            slot: Arc::new(Mutex::new(TapSlot {
+                generation: 0,
+                sender: None,
+            })),
+        }
+    }
+
+    pub fn install(&self) -> (PtyTapGuard, UnboundedReceiver<Vec<u8>>) {
+        let (tx, rx) = unbounded();
+        let mut slot = self.slot.lock().unwrap();
+        slot.generation = slot.generation.wrapping_add(1);
+        let generation = slot.generation;
+        slot.sender = Some(tx);
+        self.active.store(true, Ordering::Release);
+        (
+            PtyTapGuard {
+                tap: self.clone(),
+                generation,
+            },
+            rx,
+        )
+    }
+
+    /// Drops the active sender, immediately waking any consumer with EOF.
+    pub fn clear(&self) {
+        let mut slot = self.slot.lock().unwrap();
+        slot.sender = None;
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn feed(&self, bytes: &[u8]) {
+        if bytes.is_empty() || !self.active.load(Ordering::Acquire) {
+            return;
+        }
+        let mut slot = self.slot.lock().unwrap();
+        let closed = slot
+            .sender
+            .as_ref()
+            .is_some_and(|tx| tx.unbounded_send(bytes.to_vec()).is_err());
+        if closed {
+            slot.sender = None;
+            self.active.store(false, Ordering::Release);
+        }
+    }
+}
+
+pub struct PtyTapGuard {
+    tap: PtyTap,
+    generation: u64,
+}
+
+impl Drop for PtyTapGuard {
+    fn drop(&mut self) {
+        let mut slot = self.tap.slot.lock().unwrap();
+        if slot.generation == self.generation {
+            slot.sender = None;
+            self.tap.active.store(false, Ordering::Release);
+        }
+    }
+}
+
 pub struct ScanningReader {
     pty: Pty,
     scanner: OscScanner,
     events: UnboundedSender<ShellEvent>,
     token: Option<String>,
+    tap: PtyTap,
 }
 
 /// Space left free on each read to insert the prompt marks. They go in the same buffer and
@@ -372,6 +460,7 @@ impl Read for ScanningReader {
         };
         let readable = buf.len() - room;
         let n = self.pty.reader().read(&mut buf[..readable])?;
+        self.tap.feed(&buf[..n]);
         let events = &self.events;
         let token = self.token.as_deref();
         let mut marks = Vec::new();
@@ -413,13 +502,19 @@ pub struct ShellPty {
 
 impl ShellPty {
     /// `token` is the one in the integration's environment, if it's loaded.
-    pub fn new(pty: Pty, events: UnboundedSender<ShellEvent>, token: Option<String>) -> Self {
+    pub fn new(
+        pty: Pty,
+        events: UnboundedSender<ShellEvent>,
+        token: Option<String>,
+        tap: PtyTap,
+    ) -> Self {
         Self {
             reader: ScanningReader {
                 pty,
                 scanner: OscScanner::default(),
                 events,
                 token,
+                tap,
             },
         }
     }

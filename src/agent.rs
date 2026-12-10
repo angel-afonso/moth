@@ -275,7 +275,7 @@ pub fn explain(name: &str, text: String) -> String {
 }
 
 /// Where the agent's sessions run: an empty folder, so its own tools find nothing of the user's.
-fn session_dir() -> PathBuf {
+pub(crate) fn session_dir() -> PathBuf {
     let dir = crate::state::state_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("agent");

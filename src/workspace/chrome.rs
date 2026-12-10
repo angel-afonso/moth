@@ -231,32 +231,20 @@ impl Workspace {
             )
     }
 
-    /// Current branch with changes and ahead/behind; clicking lists branches to switch to.
+    /// Current branch (click to switch) and color-coded status summary (click for popover).
     fn render_git(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let terminal = self.active_terminal(cx);
         let git = terminal.read(cx).shell().git.clone()?;
-        let branch_color = Color::Custom(cx.tokens().syntax.subcommand);
-
-        let mut sync = Vec::new();
-        if git.behind > 0 {
-            sync.push(format!("↓{}", git.behind));
-        }
-        if git.ahead > 0 {
-            sync.push(format!("↑{}", git.ahead));
-        }
-        let mut changes = Vec::new();
-        if git.staged > 0 {
-            changes.push(format!("+{}", git.staged));
-        }
-        if git.modified > 0 {
-            changes.push(format!("~{}", git.modified));
-        }
-        if git.untracked > 0 {
-            changes.push(format!("?{}", git.untracked));
-        }
-        if git.conflicted > 0 {
-            changes.push(format!("!{}", git.conflicted));
-        }
+        let tokens = cx.tokens().clone();
+        let ui = &tokens.ui;
+        let branch_color = Color::Custom(tokens.syntax.subcommand);
+        let staged_color = tokens.status.success;
+        let modified_color = tokens.status.warning;
+        let untracked_color = tokens.terminal.ansi.cyan;
+        let conflicted_color = tokens.status.error;
+        let pull_color = tokens.status.warning;
+        let push_color = tokens.ui.accent;
+        let popover_open = self.git_popover.is_some();
 
         let menu = Button::new("branch", git.display_name())
             .style(ButtonStyle::Subtle)
@@ -271,24 +259,123 @@ impl Workspace {
             .tooltip(Tooltip::for_action_title("Switch Branch", &SwitchBranch))
             .on_click(|_, window, cx| window.dispatch_action(SwitchBranch.boxed_clone(), cx));
 
-        Some(
-            h_flex()
-                .gap_2()
-                .child(menu)
-                .when(!sync.is_empty(), |this| {
-                    this.child(
-                        Label::new(sync.join(" "))
-                            .size(LabelSize::Small)
-                            .color(Color::Warning),
-                    )
-                })
-                .when(!changes.is_empty(), |this| {
-                    this.child(
-                        Label::new(changes.join(" "))
+        let tooltip = git_status_tooltip(&git);
+        let has_sync = git.behind > 0 || git.ahead > 0;
+        let total_label = if git.total_changes == 1 {
+            "1 change".to_string()
+        } else {
+            format!("{} changes", git.total_changes)
+        };
+
+        let status_pill = h_flex()
+            .id("git-status-button")
+            .h(px(20.))
+            .px(px(6.))
+            .gap(px(5.))
+            .items_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(if popover_open {
+                ui.border_strong
+            } else {
+                tint(ui.border, 0.)
+            })
+            .cursor_pointer()
+            .when(popover_open, |this| this.bg(ui.element_selected))
+            .hover(|style| style.bg(ui.element_hover))
+            .active(|style| style.bg(ui.element_selected).border_color(ui.border_strong))
+            .tooltip(Tooltip::text(tooltip))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_git_status(window, cx)))
+            .when(!git.is_clean(), |this| {
+                this.child(
+                    Label::new(total_label.clone())
+                        .size(LabelSize::Small)
+                        .color(Color::Default),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .font_family(MONO_FONT_FAMILY)
+                        .when(git.staged > 0, |el| {
+                            el.child(
+                                Label::new(format!("+{}", git.staged))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Custom(staged_color)),
+                            )
+                        })
+                        .when(git.modified > 0, |el| {
+                            el.child(
+                                Label::new(format!("~{}", git.modified))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Custom(modified_color)),
+                            )
+                        })
+                        .when(git.untracked > 0, |el| {
+                            el.child(
+                                Label::new(format!("?{}", git.untracked))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Custom(untracked_color)),
+                            )
+                        })
+                        .when(git.conflicted > 0, |el| {
+                            el.child(
+                                Label::new(format!("!{}", git.conflicted))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Custom(conflicted_color)),
+                            )
+                        }),
+                )
+            })
+            .when(git.is_clean(), |this| {
+                this.child(
+                    Icon::new(IconName::Check)
+                        .size(IconSize::XSmall)
+                        .color(Color::Custom(staged_color)),
+                )
+                .when(!has_sync, |el| {
+                    el.child(
+                        Label::new("clean")
                             .size(LabelSize::Small)
                             .color(Color::Muted),
                     )
                 })
+            })
+            .when(has_sync, |this| {
+                this.child(
+                    Label::new("·")
+                        .size(LabelSize::Small)
+                        .color(Color::Placeholder),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .font_family(MONO_FONT_FAMILY)
+                        .when(git.behind > 0, |el| {
+                            el.child(
+                                Label::new(format!("↓{}", git.behind))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Custom(pull_color)),
+                            )
+                        })
+                        .when(git.ahead > 0, |el| {
+                            el.child(
+                                Label::new(format!("↑{}", git.ahead))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Custom(push_color)),
+                            )
+                        }),
+                )
+            });
+
+        Some(
+            h_flex()
+                .flex_none()
+                .gap(px(4.))
+                .items_center()
+                .child(menu)
+                .child(status_pill)
                 .into_any_element(),
         )
     }
@@ -329,7 +416,7 @@ impl Workspace {
         };
 
         h_flex()
-            .h(px(28.))
+            .h(STATUS_BAR_HEIGHT)
             .flex_none()
             .px(px(14.))
             .gap(metrics::SPACE_4)
@@ -517,7 +604,7 @@ impl Workspace {
 
         Some(
             h_flex()
-                .h(px(28.))
+                .h(STATUS_BAR_HEIGHT)
                 .flex_none()
                 .px(px(14.))
                 .gap(metrics::SPACE_4)
@@ -654,5 +741,92 @@ impl Workspace {
                             })),
                     ),
             )
+    }
+}
+
+fn git_status_tooltip(git: &crate::git::GitStatus) -> String {
+    let mut parts = Vec::new();
+    if git.is_clean() {
+        parts.push("Working tree clean".to_string());
+    } else {
+        let mut breakdown = Vec::new();
+        if git.staged > 0 {
+            breakdown.push(format!("+{} staged", git.staged));
+        }
+        if git.modified > 0 {
+            breakdown.push(format!("~{} modified", git.modified));
+        }
+        if git.untracked > 0 {
+            breakdown.push(format!("?{} untracked", git.untracked));
+        }
+        if git.conflicted > 0 {
+            breakdown.push(format!("!{} conflicted", git.conflicted));
+        }
+        let header = if git.total_changes == 1 {
+            "1 change".to_string()
+        } else {
+            format!("{} changes", git.total_changes)
+        };
+        if breakdown.is_empty() {
+            parts.push(header);
+        } else {
+            parts.push(format!("{header} ({})", breakdown.join(", ")));
+        }
+    }
+
+    if git.behind > 0 || git.ahead > 0 {
+        let mut sync = Vec::new();
+        if git.behind > 0 {
+            sync.push(format!("↓{} to pull", git.behind));
+        }
+        if git.ahead > 0 {
+            sync.push(format!("↑{} to push", git.ahead));
+        }
+        parts.push(sync.join(", "));
+    } else if let Some(upstream) = &git.upstream {
+        parts.push(format!("Up to date with {upstream}"));
+    } else {
+        parts.push("No upstream".to_string());
+    }
+
+    format!("{}. Click for details", parts.join(" · "))
+}
+
+#[cfg(test)]
+mod git_tooltip_tests {
+    use super::*;
+    use crate::git::GitStatus;
+
+    #[test]
+    fn formats_dirty_and_sync_tooltip() {
+        let git = GitStatus {
+            branch: Some("main".into()),
+            upstream: Some("origin/main".into()),
+            ahead: 1,
+            behind: 2,
+            staged: 3,
+            modified: 2,
+            untracked: 1,
+            conflicted: 0,
+            total_changes: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            git_status_tooltip(&git),
+            "5 changes (+3 staged, ~2 modified, ?1 untracked) · ↓2 to pull, ↑1 to push. Click for details"
+        );
+    }
+
+    #[test]
+    fn formats_clean_tooltip() {
+        let git = GitStatus {
+            branch: Some("main".into()),
+            upstream: Some("origin/main".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            git_status_tooltip(&git),
+            "Working tree clean · Up to date with origin/main. Click for details"
+        );
     }
 }

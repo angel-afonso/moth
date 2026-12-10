@@ -22,14 +22,24 @@ impl TerminalView {
             cx.notify();
             return;
         }
-        self.terminal.update(cx, |t, cx| t.paste(&text, cx));
+        self.paste_into_terminal(&text, cx);
     }
 
     pub(super) fn confirm_paste(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.pending_paste.take() {
-            self.terminal.update(cx, |t, cx| t.paste(&text, cx));
+            self.paste_into_terminal(&text, cx);
             cx.notify();
         }
+    }
+
+    fn paste_into_terminal(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.pending_cursor = None;
+        if let Some(sel) = self.take_active_line_selection(cx) {
+            self.replace_edit_range(sel.range(), text, cx);
+            cx.notify();
+            return;
+        }
+        self.terminal.update(cx, |t, cx| t.paste(text, cx));
     }
 
     pub(super) fn cancel_paste(&mut self, cx: &mut Context<Self>) {

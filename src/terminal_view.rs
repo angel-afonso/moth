@@ -17,16 +17,16 @@ use alacritty_terminal::{
     vte::ansi::{Color as AnsiColor, CursorShape, NamedColor},
 };
 use gpui::{
-    App, BorderStyle, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable,
-    Font, FontStyle, FontWeight, Hsla, InputHandler, KeyDownEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ScrollDelta,
-    ScrollWheelEvent, ShapedLine, StrikethroughStyle, Subscription, TextAlign, TextRun,
-    UTF16Selection, UnderlineStyle, Window, actions, anchored, canvas, deferred, div, fill,
-    outline, point, prelude::*, px, size, transparent_black,
+    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Entity,
+    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, InputHandler, KeyDownEvent,
+    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
+    ScrollDelta, ScrollWheelEvent, ShapedLine, StrikethroughStyle, Subscription, TextAlign,
+    TextRun, UTF16Selection, UnderlineStyle, Window, actions, anchored, canvas, deferred, div,
+    fill, outline, point, prelude::*, px, relative, size, transparent_black,
 };
 use ui::{
-    Button, ButtonCommon, ButtonSize, ButtonStyle, Clickable, Color, HighlightedLabel, Icon,
-    IconName, IconSize, Label, LabelCommon, LabelSize, TintColor, h_flex, v_flex,
+    Button, ButtonCommon, ButtonSize, ButtonStyle, Clickable, Color, Disableable, HighlightedLabel,
+    Icon, IconName, IconSize, Label, LabelCommon, LabelSize, TintColor, Tooltip, h_flex, v_flex,
 };
 
 use crate::{
@@ -57,12 +57,15 @@ mod pointer;
 
 use self::{
     completion_menu::CompletionMenu,
-    edit_line::{CharCell, click_target, locate_input, token_cells},
+    edit_line::{
+        LineSelection, char_cells, click_target, cursor_grid_point, locate_input, token_cells,
+        word_span_at,
+    },
     grid_layout::{Overlays, layout_grid},
     input_handler::TerminalInputHandler,
     link_hover::{HoveredLink, LinkTarget, link_at},
-    output_search::{OutputSearch, SearchMatch},
-    pointer::Press,
+    output_search::{OutputSearch, SearchMatches},
+    pointer::{EditPress, Press},
 };
 
 actions!(
@@ -70,6 +73,10 @@ actions!(
     [
         Paste,
         Copy,
+        Cut,
+        SelectAll,
+        Undo,
+        Redo,
         FindOutput,
         ZoomIn,
         ZoomOut,
@@ -111,6 +118,12 @@ pub struct TerminalView {
     link_press: Option<LinkTarget>,
     /// Left button pressed outside a link: the selection's starting point.
     press: Option<Press>,
+    /// Left button pressed on the command line being edited.
+    edit_press: Option<EditPress>,
+    /// Text-editor selection on the command line being edited.
+    line_selection: Option<LineSelection>,
+    /// Optimistic cursor position `(buffer, char_ix)` while a cursor move is on its way to zsh.
+    pending_cursor: Option<(String, usize)>,
     /// Last pointer position while a text selection is being dragged. The timer uses it to
     /// extend the selection after scrolling past the top or bottom edge.
     selection_drag_position: Option<Point<Pixels>>,
@@ -164,6 +177,9 @@ impl TerminalView {
             hover_point: None,
             link_press: None,
             press: None,
+            edit_press: None,
+            line_selection: None,
+            pending_cursor: None,
             selection_drag_position: None,
             selection_autoscroll: None,
             reported_press: false,
@@ -351,7 +367,8 @@ impl TerminalView {
         let only_alt = m.alt && !(m.control || m.shift || m.platform);
         let whole = plain && matches!(keystroke.key.as_str(), "right" | "end");
         let word = only_alt && keystroke.key == "right";
-        if (whole || word)
+        if self.active_line_selection(cx).is_none()
+            && (whole || word)
             && let Some(rest) = self.terminal.read(cx).suggestion(cx)
         {
             let accepted = if whole {
@@ -359,8 +376,14 @@ impl TerminalView {
             } else {
                 crate::shell::next_word(&rest).to_string()
             };
+            self.clear_edit_selection();
             self.terminal
                 .update(cx, |t, cx| t.input(accepted.into_bytes(), cx));
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.handle_prompt_key(keystroke, cx) {
             cx.stop_propagation();
             return;
         }
@@ -368,6 +391,7 @@ impl TerminalView {
         let mode = self.terminal.read(cx).mode();
         let option_as_meta = cx.global::<OptionAsMeta>().0;
         if let Some(esc) = keys::to_esc_str(&event.keystroke, mode, option_as_meta) {
+            self.clear_edit_selection();
             self.selected_block = None;
             self.terminal
                 .update(cx, |t, cx| t.input(esc.into_owned().into_bytes(), cx));
@@ -376,6 +400,10 @@ impl TerminalView {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sel) = self.active_line_selection(cx) {
+            cx.write_to_clipboard(ClipboardItem::new_string(sel.text()));
+            return;
+        }
         let selected = self
             .terminal
             .read(cx)
@@ -409,6 +437,61 @@ impl TerminalView {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
+
+    fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(sel) = self.take_active_line_selection(cx) {
+            cx.write_to_clipboard(ClipboardItem::new_string(sel.text()));
+            self.replace_edit_range(sel.range(), "", cx);
+            cx.notify();
+        }
+    }
+
+    fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(line) = self.current_edit(cx)
+            && !line.buffer.is_empty()
+        {
+            self.terminal.read(cx).term.lock().selection = None;
+            let len = line.buffer.chars().count();
+            self.line_selection = LineSelection::new(line.buffer.clone(), 0, len);
+            self.set_edit_cursor(&line.buffer, len, cx);
+            cx.notify();
+            return;
+        }
+        let term = self.terminal.read(cx).term.clone();
+        let mut term = term.lock();
+        let top = term.topmost_line();
+        let bottom = term.bottommost_line();
+        let last_col = alacritty_terminal::index::Column(term.columns().saturating_sub(1));
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            AlacPoint::new(top, alacritty_terminal::index::Column(0)),
+            Side::Left,
+        );
+        sel.update(AlacPoint::new(bottom, last_col), Side::Right);
+        term.selection = Some(sel);
+        drop(term);
+        cx.notify();
+    }
+
+    fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal.read(cx).at_prompt() {
+            self.clear_edit_selection();
+            self.terminal.update(cx, |t, cx| {
+                t.undo_line(cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.terminal.read(cx).at_prompt() {
+            self.clear_edit_selection();
+            self.terminal.update(cx, |t, cx| {
+                t.redo_line(cx);
+            });
+            cx.notify();
+        }
+    }
 }
 
 impl Focusable for TerminalView {
@@ -437,34 +520,43 @@ impl Render for TerminalView {
             .as_ref()
             .filter(|remote| remote.identity.production)
             .map(|remote| remote.identity.color(cx));
+        self.sync_edit_state(cx);
         self.sync_completion(cx);
         let completion_menu = self.render_completion_menu(window, cx);
         let completion_ghost = self.completion_ghost();
         let agent_panel = self.render_agent_panel(window, cx);
         let fix_hint = self.render_fix_hint(window, cx);
         let selected_block = self.selected_block;
+        let line_selection = self.active_line_selection(cx);
+        let pending_cursor = self.pending_cursor.clone();
         let paste_guard = self.render_paste_guard(cx);
         let geometry = self.geometry.clone();
         let font_size = px(cx.global::<FontSize>().0);
-        let search_match = self
+        let search_matches = self
             .search
             .as_ref()
-            .and_then(|search| search.current.clone());
+            .and_then(|search| search.matches.clone());
         let search_bar = self.search.as_ref().map(|search| {
+            let ui = cx.tokens().ui.clone();
+            let count = search.count_label();
+            let has_matches = search.has_matches();
             v_flex()
                 .absolute()
                 .top(px(4.))
                 .right(px(12.))
-                .w(px(360.))
+                .w(px(400.))
+                .max_w(relative(0.94))
                 .p(px(8.))
-                .gap(px(8.))
-                .bg(cx.tokens().ui.surface)
+                .gap(px(6.))
+                .rounded(px(8.))
+                .bg(ui.surface)
                 .border_1()
-                .border_color(cx.tokens().ui.border)
+                .border_color(ui.border_strong)
+                .shadow_lg()
                 .child(
                     h_flex()
                         .w_full()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .child(
                             div()
                                 .flex_1()
@@ -472,18 +564,42 @@ impl Render for TerminalView {
                                 .overflow_hidden()
                                 .child(search.input.clone()),
                         )
-                        .child(Button::new("previous-output-match", "↑").on_click(
-                            cx.listener(|this, _, _, cx| this.find_match(true, false, cx)),
-                        ))
-                        .child(Button::new("next-output-match", "↓").on_click(
-                            cx.listener(|this, _, _, cx| this.find_match(false, false, cx)),
-                        ))
+                        .when_some(count, |el, count| {
+                            el.child(Label::new(count).size(LabelSize::XSmall).color(
+                                if has_matches {
+                                    Color::Muted
+                                } else {
+                                    Color::Placeholder
+                                },
+                            ))
+                        })
+                        .child(
+                            Button::new("previous-output-match", "↑")
+                                .disabled(!has_matches)
+                                .tooltip(Tooltip::text("Previous Match (↑ / ⏎)"))
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.step_search(false, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("next-output-match", "↓")
+                                .disabled(!has_matches)
+                                .tooltip(Tooltip::text("Next Match (↓ / ⇧⏎)"))
+                                .on_click(cx.listener(|this, _, _, cx| this.step_search(true, cx))),
+                        )
                         .child(
                             Button::new("close-output-search", "×")
+                                .tooltip(Tooltip::text("Close (Esc)"))
                                 .on_click(cx.listener(|this, _, w, cx| this.close_search(w, cx))),
                         ),
                 )
-                .child(Label::new(search.message.clone()).size(LabelSize::Small))
+                .when(!search.message.is_empty(), |el| {
+                    el.child(
+                        Label::new(search.message.clone())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Placeholder),
+                    )
+                })
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -498,7 +614,7 @@ impl Render for TerminalView {
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
                         "escape" => this.close_search(window, cx),
-                        "enter" => this.find_match(event.keystroke.modifiers.shift, false, cx),
+                        "enter" => this.step_search(event.keystroke.modifiers.shift, cx),
                         _ => return,
                     }
                     cx.stop_propagation();
@@ -556,6 +672,10 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.zoom(None, cx)))
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::cut))
+            .on_action(cx.listener(Self::select_all))
+            .on_action(cx.listener(Self::undo))
+            .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_mouse_down))
@@ -613,21 +733,27 @@ impl Render for TerminalView {
                             link_cells,
                             completion_ghost,
                             selected_block,
+                            line_selection,
+                            pending_cursor,
                         };
                         let layout = layout_grid(
                             &terminal,
                             bounds,
                             overlays,
                             font_size,
-                            search_match,
+                            search_matches,
                             window,
                             cx,
                         );
                         geometry.set(Some(layout.geometry));
                         layout
                     },
-                    move |_, layout, window, cx| {
-                        layout.paint(window, cx);
+                    move |bounds, layout, window, cx| {
+                        // Clip grid painting (including scrolled block-art/QR rows) strictly to the
+                        // canvas bounds so output can never draw over the tab bar or padding.
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            layout.paint(window, cx);
+                        });
                         window.handle_input(
                             &focus_handle,
                             TerminalInputHandler {
