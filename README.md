@@ -63,16 +63,19 @@ The shortcuts below are macOS's. On Linux and Windows, where Ctrl on its own bel
 | ⌘R | Search history (⏎ puts it on the prompt, ⌘⏎ runs it, Tab filters by folder or failures) |
 | ⌘L | Clear the screen and scrollback |
 | ⌘⇧R | Reconnect a dropped SSH session |
-| ⌘V | Paste (honors bracketed paste) |
-| ⌘C | Copy the selection (with no selection, the visible screen) |
+| ⌘V | Paste (honors bracketed paste; replaces the selection at the prompt) |
+| ⌘C · ⌘X | Copy the selection (with no selection, the visible screen) · cut the prompt selection |
+| ⌘A | Select the command line (or the output when the prompt is empty) |
+| ⌘Z / ⇧⌘Z | Undo / redo on the command line |
 | Tab | Shell completion, as usual (`Doc` → `Documents/`) |
 | ⌃Space | App suggestions (↑↓ choose, Tab complete, ⏎ run, esc close) |
 | → / End · ⌥→ | Accept the gray suggestion (the fix for a failed command, or history) · only its next word |
 | ⌘I | Ask the agent for a command |
 | ⌘⇧I | Ask the agent to fix the last command |
 | ⌘⇧A | Agent mode: the agent works in the current folder |
-| ⌥← / ⌥→ · ⌥⌦ | Previous / next word · delete the next word (at the prompt) |
-| ⌘← / ⌘→ · ⌘⌫ | Start / end of line · delete the line (at the prompt) |
+| ⌥← / ⌥→ · ⌥⌫ / ⌥⌦ | Previous / next word · delete the previous / next word (at the prompt) |
+| ⌘← / ⌘→ · ⌘⌫ / ⌘⌦ | Start / end of line · delete to the start / end of the line (at the prompt) |
+| ⇧← / ⇧→ · ⇧⌥← / ⇧⌥→ · ⇧⌘← / ⇧⌘→ | Select by character, word, or to the start / end of the command line |
 
 ## Panes
 
@@ -139,6 +142,7 @@ Tab at the prompt is the shell's completion, so navigating folders with `Doc` + 
 When a command fails, Moth looks for a fix on the machine, without sending anything anywhere, and shows it in gray at the next prompt, with a note saying where it comes from. → or End accepts it, as with the history suggestion; it's typed on the prompt, not run. It finds:
 
 - the command the tool itself printed (`git push` without an upstream → `git push --set-upstream origin main`);
+- scripts piped into `sh`, `bash` or `zsh` that fail because standard input is not a terminal: suggests saving the script to a temporary file and rerunning it with input from `/dev/tty`. This supports simple `curl`, `wget` and `cat` pipelines, checks that the download or read succeeded before execution, and removes the temporary file afterward. Accepting and running the suggestion repeats the script, including any installation steps;
 - the word the tool says you meant (`git stauts` → `git status`, `cargo biuld` → `cargo build`, `npm isntall` → `npm install`);
 - a command name that's a typo of one on the PATH or an alias (`gti` → `git`), or a script in the current folder run without `./`;
 - a folder or branch that's a typo of one that exists (`cd Documnets`, `git checkout mian`).

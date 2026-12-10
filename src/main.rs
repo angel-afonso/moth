@@ -98,8 +98,13 @@ fn menus() -> Vec<Menu> {
         Menu {
             name: "Edit".into(),
             items: vec![
+                MenuItem::action("Undo", view::Undo),
+                MenuItem::action("Redo", view::Redo),
+                MenuItem::separator(),
+                MenuItem::action("Cut", view::Cut),
                 MenuItem::action("Copy", view::Copy),
                 MenuItem::action("Paste", view::Paste),
+                MenuItem::action("Select All", view::SelectAll),
                 MenuItem::action("Copy Command Output", view::CopyCommandOutput),
                 MenuItem::separator(),
                 MenuItem::action("Ask Agent…", view::AskAgent),

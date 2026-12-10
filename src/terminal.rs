@@ -5,6 +5,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use std::{
     borrow::Cow,
     collections::HashMap,
+    ops::Range,
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::Arc,
@@ -892,6 +893,45 @@ impl Terminal {
         true
     }
 
+    /// Moves zsh's cursor to character index `cursor` on the current prompt line.
+    pub fn move_line_cursor(&mut self, cursor: usize, cx: &mut Context<Self>) -> bool {
+        if !self.at_prompt() {
+            return false;
+        }
+        self.input(format!("\x1b[202~C;{cursor}\x07").into_bytes(), cx);
+        true
+    }
+
+    /// Replaces character range `range` on the current prompt line with `text`.
+    pub fn replace_line_range(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.at_prompt() {
+            return false;
+        }
+        self.input(encode_line_replace(range, text).into_bytes(), cx);
+        true
+    }
+
+    pub fn undo_line(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.at_prompt() {
+            return false;
+        }
+        self.input(b"\x1b[202~U;\x07".to_vec(), cx);
+        true
+    }
+
+    pub fn redo_line(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.at_prompt() {
+            return false;
+        }
+        self.input(b"\x1b[202~Y;\x07".to_vec(), cx);
+        true
+    }
+
     /// Clears the scrollback and, if the shell is at the prompt, asks it to redraw the screen.
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.term.lock().grid_mut().clear_history();
@@ -1064,6 +1104,18 @@ fn prompt_text(command: &str, bracketed: bool) -> Option<String> {
     bracketed.then(|| format!("\x1b[200~{}\x1b[201~", clean.replace('\n', "\r")))
 }
 
+fn encode_line_replace(range: Range<usize>, text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let clean: String = text
+        .chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|&c| c == '\n' || !c.is_control())
+        .collect();
+    let start = range.start;
+    let end = range.end.max(start);
+    format!("\x1b[202~R;{start};{end};{clean}\x07")
+}
+
 #[cfg(test)]
 mod tests {
     use super::remote_cwd_from_title;
@@ -1113,6 +1165,10 @@ mod tests {
         assert_eq!(
             prompt_text("cd build\nmake install\n", true).as_deref(),
             Some("\x1b[200~cd build\rmake install\x1b[201~")
+        );
+        assert_eq!(
+            super::encode_line_replace(4..10, "status\x07\t--short\r\n"),
+            "\x1b[202~R;4;10;status --short\n\x07"
         );
     }
 

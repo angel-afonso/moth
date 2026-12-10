@@ -473,6 +473,7 @@ impl Render for AgentPanel {
 
         let input = self.input.clone().map(|input| {
             h_flex()
+                .min_w_0()
                 .px(px(10.))
                 .py(px(6.))
                 .rounded(metrics::RADIUS_ROW)
@@ -660,6 +661,7 @@ impl Render for AgentPanel {
             .border_color(ui.border_strong)
             .rounded(px(10.))
             .shadow_lg()
+            .overflow_hidden()
             .child(header)
             .children(warnings)
             .children(failed_command)

@@ -66,6 +66,11 @@ _moth_precmd() {
     add-zle-hook-widget line-init _moth_report_line
     add-zle-hook-widget line-pre-redraw _moth_report_line
     add-zle-hook-widget line-finish _moth_line_finish
+    zle -N _moth_edit
+    local km
+    for km in emacs viins vicmd; do
+      bindkey -M "$km" '\e[202~' _moth_edit 2>/dev/null
+    done
     _moth_osc "7777;H;${HISTFILE:-$HOME/.zsh_history}"
     _moth_osc "7777;P;$PATH"
     _moth_osc "7777;N;${(k)aliases} ${(k)galiases} ${(k)functions} ${(k)builtins} ${(k)reswords}"
@@ -156,6 +161,41 @@ _moth_report_line() {
 }
 
 _moth_line_finish() { _moth_osc "7777;F" }
+
+# App-driven cursor moves, range replacements and undo/redo (`\e[202~<op>;<args>\a`).
+_moth_edit() {
+  local line="" ch
+  while IFS= read -rk1 ch; do
+    [[ "$ch" == $'\x07' ]] && break
+    line+="$ch"
+  done
+  local op=${line%%;*} rest=${line#*;}
+  case "$op" in
+    C)
+      local -i pos=$rest
+      (( pos < 0 )) && pos=0
+      (( pos > ${#BUFFER} )) && pos=${#BUFFER}
+      CURSOR=$pos
+      ;;
+    R)
+      local -i start=${rest%%;*}
+      local rest2=${rest#*;}
+      local -i end=${rest2%%;*}
+      local text=${rest2#*;}
+      (( start < 0 )) && start=0
+      (( end < start )) && end=$start
+      (( start > ${#BUFFER} )) && start=${#BUFFER}
+      (( end > ${#BUFFER} )) && end=${#BUFFER}
+      local prefix="" suffix=""
+      (( start > 0 )) && prefix=${BUFFER[1,start]}
+      (( end < ${#BUFFER} )) && suffix=${BUFFER[end+1,-1]}
+      BUFFER="${prefix}${text}${suffix}"
+      CURSOR=$(( start + ${#text} ))
+      ;;
+    U) zle undo ;;
+    Y) zle redo ;;
+  esac
+}
 
 precmd_functions=(_moth_precmd ${precmd_functions:#_moth_precmd})
 add-zsh-hook preexec _moth_preexec

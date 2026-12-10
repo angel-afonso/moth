@@ -221,6 +221,10 @@ pub(super) struct Overlays {
     pub(super) completion_ghost: Option<String>,
     /// Command block selected with ⌘↑/⌘↓.
     pub(super) selected_block: Option<blocks::Anchor>,
+    /// Active selection on the command line being edited.
+    pub(super) line_selection: Option<LineSelection>,
+    /// Optimistic cursor position while a cursor move is on its way to zsh.
+    pub(super) pending_cursor: Option<(String, usize)>,
 }
 
 pub(super) fn layout_grid(
@@ -238,6 +242,8 @@ pub(super) fn layout_grid(
         link_cells,
         completion_ghost,
         selected_block,
+        line_selection,
+        pending_cursor,
     } = overlays;
     let base_font = terminal_font(cx);
     let line_height = TERMINAL_LINE_HEIGHT * (font_size / TERMINAL_FONT_SIZE);
@@ -311,6 +317,18 @@ pub(super) fn layout_grid(
         .as_ref()
         .map(|(line, tokens, cells)| token_cells(&line.buffer, tokens, cells))
         .unwrap_or_default();
+    let active_selection = located
+        .as_ref()
+        .and_then(|(line, _, _)| line_selection.filter(|sel| sel.buffer == line.buffer));
+    let selected_edit_cells: std::collections::HashSet<(i32, usize)> =
+        match (&active_selection, &located) {
+            (Some(sel), Some((_, _, cells))) => sel
+                .range()
+                .filter_map(|ix| cells.get(ix))
+                .map(|p| (p.line.0, p.column.0))
+                .collect(),
+            _ => Default::default(),
+        };
 
     let mut backgrounds = block_decorations(
         &term,
@@ -389,7 +407,9 @@ pub(super) fn layout_grid(
             .is_some_and(|range| range.contains(&indexed.point))
         {
             Some(tint(tokens.terminal.ansi.yellow, 0.45))
-        } else if selection.is_some_and(|range| range.contains(indexed.point)) {
+        } else if selection.is_some_and(|range| range.contains(indexed.point))
+            || selected_edit_cells.contains(&(indexed.point.line.0, indexed.point.column.0))
+        {
             Some(tokens.terminal.selection)
         } else {
             None
@@ -478,7 +498,9 @@ pub(super) fn layout_grid(
 
     // History suggestion, in gray starting at the cursor.
     let mut ghost_first = None;
-    if let (Some(rest), Some((line, _, _))) = (suggestion, located.as_ref()) {
+    if active_selection.is_none()
+        && let (Some(rest), Some((line, _, _))) = (suggestion, located.as_ref())
+    {
         let cursor_point = term.grid().cursor.point;
         let viewport_line = cursor_point.line.0 + display_offset;
         let free: usize = (cursor_point.column.0..columns)
@@ -513,12 +535,22 @@ pub(super) fn layout_grid(
     let mut cursor = None;
     let mut cursor_text = None;
     let mut cursor_bounds = None;
-    let cursor_line = content.cursor.point.line.0 + display_offset;
+    let edit_cursor_point = located.as_ref().and_then(|(line, _, points)| {
+        let target = active_selection.as_ref().map(|sel| sel.head).or_else(|| {
+            pending_cursor
+                .as_ref()
+                .filter(|(buf, _)| *buf == line.buffer)
+                .map(|(_, pos)| *pos)
+        })?;
+        let cells = char_cells(&term, points);
+        cursor_grid_point(&term, &cells, target, columns)
+    });
+    let cursor_point = edit_cursor_point.unwrap_or(content.cursor.point);
+    let cursor_line = cursor_point.line.0 + display_offset;
     if (0..lines as i32).contains(&cursor_line) {
         let line = cursor_line as usize;
-        let column = content.cursor.point.column.0;
-        let cell =
-            &term.grid()[AlacPoint::new(content.cursor.point.line, content.cursor.point.column)];
+        let column = cursor_point.column.0;
+        let cell = &term.grid()[AlacPoint::new(cursor_point.line, cursor_point.column)];
         let width = if cell.flags.contains(Flags::WIDE_CHAR) {
             2.
         } else {
@@ -537,6 +569,10 @@ pub(super) fn layout_grid(
                 strikethrough: false,
             };
             cursor_text = Some((at, shape(marked, &style)));
+        } else if active_selection.is_some() {
+            if focused {
+                cursor = Some(fill(Bounds::new(at, size(px(2.), line_height)), accent));
+            }
         } else {
             match (content.cursor.shape, focused) {
                 (CursorShape::Hidden, _) => {}
