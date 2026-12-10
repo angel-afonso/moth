@@ -102,18 +102,21 @@ pub fn wrap_remote_command(command: &str, token: &str) -> String {
     let (a, b) = token.split_at(mid);
     let normalized = command.replace("\r\n", "\n").replace('\r', "\n");
     let normalized = normalized.trim_end_matches('\n');
-    let eval_expr = if !normalized.contains('\n') {
-        format!("eval {}", posix_single_quote(normalized))
+    let eval_arg = if !normalized.contains('\n') {
+        posix_single_quote(normalized)
     } else {
         let lines: Vec<String> = normalized.split('\n').map(posix_single_quote).collect();
-        format!("eval \"$(printf -- '%s\\n' {})\"", lines.join(" "))
+        format!("\"$(printf -- '%s\\n' {})\"", lines.join(" "))
     };
-    // Ctrl-U clears stray input before the cursor; leading space respects ignorespace history.
+    // `command eval` stops POSIX `dash` from aborting on a syntax error; zsh calls `eval` directly
+    // because `command` skips builtins there. Leading Ctrl-U + space clears input and skips history.
     format!(
         "\x15 __moth_op=${{PAGER-}}; __moth_og=${{GIT_PAGER-}}; __moth_os=${{SYSTEMD_PAGER-}}; \
          export PAGER=cat GIT_PAGER=cat SYSTEMD_PAGER=cat; \
+         __moth_run() {{ if [ -n \"${{ZSH_VERSION-}}\" ]; then eval \"$1\"; else command eval \"$1\"; fi; }}; \
          printf '\\n%s%s\\n' '__MOTH_B_{a}' '{b}__'; \
-         if {eval_expr}; then __moth_ec=0; else __moth_ec=$?; fi; \
+         if __moth_run {eval_arg}; then __moth_ec=0; else __moth_ec=$?; fi; \
+         unset -f __moth_run; \
          [ -n \"$__moth_op\" ] && PAGER=\"$__moth_op\" || unset PAGER; \
          [ -n \"$__moth_og\" ] && GIT_PAGER=\"$__moth_og\" || unset GIT_PAGER; \
          [ -n \"$__moth_os\" ] && SYSTEMD_PAGER=\"$__moth_os\" || unset SYSTEMD_PAGER; \
@@ -811,44 +814,49 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wrapped_commands_run_cleanly_in_posix_sh() {
-        use std::process::Command;
+        use std::{path::Path, process::Command};
 
-        for (cmd, want_out, want_code) in [
-            ("echo 'hello world' # trailing comment", "hello world\n", 0),
-            ("echo \"bang!\"", "bang!\n", 0),
-            ("false", "", 1),
-            ("printf 'no-newline'", "no-newline", 0),
-            (
-                "cat <<'EOF'\nalpha $HOME\nbeta\nEOF",
-                "alpha $HOME\nbeta\n",
-                0,
-            ),
-            ("if then", "", 2), // syntax error still prints end sentinel!
-        ] {
-            let token = "aabbccdd11223344";
-            let wrapped = wrap_remote_command(cmd, token);
-            let script = wrapped.trim_start_matches('\x15').trim_end_matches('\r');
-            let out = Command::new("/bin/sh")
-                .arg("-c")
-                .arg(script)
-                .output()
-                .expect("run /bin/sh");
-            let mut combined = out.stdout;
-            combined.extend_from_slice(&out.stderr);
-            let mut parser = CaptureParser::new(token);
-            let step = parser.feed(&combined);
-            match step {
-                CaptureStep::Finished {
-                    output, exit_code, ..
-                } => {
-                    if cmd == "if then" {
-                        assert_ne!(exit_code, 0);
-                    } else {
-                        assert_eq!(output, want_out, "cmd: {cmd}");
-                        assert_eq!(exit_code, want_code, "cmd: {cmd}");
+        for shell in ["/bin/sh", "/bin/dash", "/bin/bash", "/bin/zsh", "/bin/ksh"] {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            for (cmd, want_out, want_code) in [
+                ("echo 'hello world' # trailing comment", "hello world\n", 0),
+                ("echo \"bang!\"", "bang!\n", 0),
+                ("false", "", 1),
+                ("printf 'no-newline'", "no-newline", 0),
+                (
+                    "cat <<'EOF'\nalpha $HOME\nbeta\nEOF",
+                    "alpha $HOME\nbeta\n",
+                    0,
+                ),
+                ("if then", "", 2), // syntax error still prints end sentinel!
+            ] {
+                let token = "aabbccdd11223344";
+                let wrapped = wrap_remote_command(cmd, token);
+                let script = wrapped.trim_start_matches('\x15').trim_end_matches('\r');
+                let out = Command::new(shell)
+                    .arg("-c")
+                    .arg(script)
+                    .output()
+                    .unwrap_or_else(|e| panic!("run {shell}: {e}"));
+                let mut combined = out.stdout;
+                combined.extend_from_slice(&out.stderr);
+                let mut parser = CaptureParser::new(token);
+                let step = parser.feed(&combined);
+                match step {
+                    CaptureStep::Finished {
+                        output, exit_code, ..
+                    } => {
+                        if cmd == "if then" {
+                            assert_ne!(exit_code, 0, "shell: {shell}");
+                        } else {
+                            assert_eq!(output, want_out, "shell: {shell}, cmd: {cmd}");
+                            assert_eq!(exit_code, want_code, "shell: {shell}, cmd: {cmd}");
+                        }
                     }
+                    other => panic!("expected Finished for `{cmd}` in {shell}, got {other:?}"),
                 }
-                other => panic!("expected Finished for `{cmd}`, got {other:?}"),
             }
         }
     }
