@@ -14,6 +14,21 @@ pub(super) struct Press {
     dragged: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditDragMode {
+    Char,
+    Word,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct EditPress {
+    buffer: String,
+    anchor: Range<usize>,
+    mode: EditDragMode,
+    grid_point: AlacPoint,
+    grid_side: Side,
+}
+
 impl TerminalView {
     /// Number of display rows to scroll for an edge drag. Moving farther beyond an edge speeds
     /// the drag up, while a pointer just beyond it still scrolls one row at a time.
@@ -235,6 +250,12 @@ impl TerminalView {
             return;
         }
 
+        if self.try_edit_mouse_down(event, cx) {
+            return;
+        }
+        self.line_selection = None;
+        self.edit_press = None;
+
         let term = self.terminal.read(cx).term.clone();
         let mut term = term.lock();
         let Some((point, side)) = self.grid_point_side(event.position, &term, false) else {
@@ -284,6 +305,9 @@ impl TerminalView {
                     &event.modifiers,
                     cx,
                 );
+                return;
+            }
+            if self.drag_edit_selection(event.position, cx) {
                 return;
             }
             if let Some(mut press) = self.press {
@@ -373,16 +397,17 @@ impl TerminalView {
             }
             return;
         }
-        match self.press.take() {
-            Some(press) if press.dragged => {
-                let term = self.terminal.read(cx).term.clone();
-                let mut term = term.lock();
-                if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
-                    term.selection = None;
-                }
+        if self.edit_press.take().is_some() {
+            return;
+        }
+        if let Some(press) = self.press.take()
+            && press.dragged
+        {
+            let term = self.terminal.read(cx).term.clone();
+            let mut term = term.lock();
+            if term.selection.as_ref().is_some_and(|s| s.is_empty()) {
+                term.selection = None;
             }
-            Some(_) => self.move_edit_cursor(event.position, cx),
-            None => {}
         }
     }
 
@@ -423,63 +448,208 @@ impl TerminalView {
         }
     }
 
-    /// Click on the line being typed: moves zsh's cursor there, like in an
-    /// editor, by sending the needed arrow keys.
-    fn move_edit_cursor(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+    /// Click, Shift+click, double-click, or triple-click on the command line being typed:
+    /// places the cursor and manages command-line selection like a text editor.
+    fn try_edit_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
+        let shift = event.modifiers.shift;
         let Some(geometry) = self.geometry.get() else {
-            return;
+            return false;
         };
-        let terminal = self.terminal.read(cx);
-        let Some(edit) = terminal
-            .shell()
-            .line
-            .clone()
-            .filter(|_| terminal.at_prompt())
-        else {
-            return;
+        let Some(current) = self.current_edit(cx).filter(|e| !e.buffer.is_empty()) else {
+            return false;
         };
-        let column = (position.x - geometry.origin.x) / geometry.cell_width;
-        let row = ((position.y - geometry.origin.y) / geometry.line_height).floor();
+        let column = (event.position.x - geometry.origin.x) / geometry.cell_width;
+        let row = (event.position.y - geometry.origin.y) / geometry.line_height;
         if column < 0. || row < 0. {
-            return;
+            return false;
         }
-        let grid_line = row as i32 - geometry.display_offset;
-
-        let term = terminal.term.clone();
-        let term = term.lock();
-        let Some(points) = locate_input(&term, &edit) else {
-            return;
+        let (point, side, cells) = {
+            let terminal = self.terminal.read(cx);
+            let Some(shell_edit) = terminal
+                .shell()
+                .line
+                .as_ref()
+                .filter(|_| terminal.at_prompt())
+            else {
+                return false;
+            };
+            let term = terminal.term.clone();
+            let mut term = term.lock();
+            if shift && term.selection.is_some() {
+                return false;
+            }
+            let Some((point, side)) = self.grid_point_side(event.position, &term, false) else {
+                return false;
+            };
+            let Some(points) = locate_input(&term, shell_edit) else {
+                return false;
+            };
+            let cells = char_cells(&term, &points);
+            if click_target(&cells, point.line.0, column).is_none() {
+                return false;
+            }
+            term.selection = None;
+            (point, side, cells)
         };
-        let cells: Vec<CharCell> = points
-            .iter()
-            .map(|p| CharCell {
-                line: p.line.0,
-                column: p.column.0,
-                width: if term.grid()[*p].flags.contains(Flags::WIDE_CHAR) {
-                    2
+        let Some(target) = click_target(&cells, point.line.0, column) else {
+            return false;
+        };
+
+        self.press = None;
+        let buffer = current.buffer;
+        if event.click_count >= 3 {
+            let len = buffer.chars().count();
+            self.line_selection = LineSelection::new(buffer.clone(), 0, len);
+            self.set_edit_cursor(&buffer, len, cx);
+            self.edit_press = None;
+            cx.notify();
+            return true;
+        }
+        if event.click_count == 2 {
+            let char_ix = cells
+                .iter()
+                .position(|c| {
+                    c.line == point.line.0
+                        && column >= c.column as f32
+                        && column < (c.column + c.width) as f32
+                })
+                .unwrap_or_else(|| target.saturating_sub(1));
+            let span = word_span_at(&buffer, char_ix);
+            self.line_selection = LineSelection::new(buffer.clone(), span.start, span.end);
+            self.set_edit_cursor(&buffer, span.end, cx);
+            self.edit_press = Some(EditPress {
+                buffer,
+                anchor: span,
+                mode: EditDragMode::Word,
+                grid_point: point,
+                grid_side: side,
+            });
+            cx.notify();
+            return true;
+        }
+        if shift {
+            let anchor = self
+                .active_line_selection(cx)
+                .map_or(current.cursor, |s| s.anchor);
+            self.line_selection = LineSelection::new(buffer.clone(), anchor, target);
+            self.set_edit_cursor(&buffer, target, cx);
+            self.edit_press = Some(EditPress {
+                buffer,
+                anchor: anchor..anchor,
+                mode: EditDragMode::Char,
+                grid_point: point,
+                grid_side: side,
+            });
+            cx.notify();
+            return true;
+        }
+
+        self.line_selection = None;
+        self.set_edit_cursor(&buffer, target, cx);
+        self.edit_press = Some(EditPress {
+            buffer,
+            anchor: target..target,
+            mode: EditDragMode::Char,
+            grid_point: point,
+            grid_side: side,
+        });
+        cx.notify();
+        true
+    }
+
+    /// Updates a drag started on the command line, or hands off to terminal grid selection if the
+    /// pointer crosses upward into previous output.
+    fn drag_edit_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let Some(edit_press) = self.edit_press.clone() else {
+            return false;
+        };
+        let Some(geometry) = self.geometry.get() else {
+            return true;
+        };
+        let (point, side, cells) = {
+            let terminal = self.terminal.read(cx);
+            let shell_edit = terminal
+                .shell()
+                .line
+                .as_ref()
+                .filter(|l| terminal.at_prompt() && l.buffer == edit_press.buffer);
+            let Some(shell_edit) = shell_edit else {
+                self.edit_press = None;
+                return false;
+            };
+            let term = terminal.term.clone();
+            let mut term = term.lock();
+            let Some((point, side)) = self.grid_point_side(position, &term, true) else {
+                return true;
+            };
+            let Some(points) = locate_input(&term, shell_edit) else {
+                return true;
+            };
+            let cells = char_cells(&term, &points);
+            if let Some(first) = cells.first()
+                && point.line.0 < first.line
+            {
+                let mut sel = Selection::new(
+                    SelectionType::Simple,
+                    edit_press.grid_point,
+                    edit_press.grid_side,
+                );
+                sel.update(point, side);
+                term.selection = Some(sel);
+                drop(term);
+                self.edit_press = None;
+                self.line_selection = None;
+                self.press = Some(Press {
+                    point: edit_press.grid_point,
+                    side: edit_press.grid_side,
+                    dragged: true,
+                });
+                self.selection_drag_position = Some(position);
+                self.start_selection_autoscroll(cx);
+                cx.notify();
+                return true;
+            }
+            (point, side, cells)
+        };
+        let _ = side;
+        let (Some(first), Some(last)) = (cells.first(), cells.last()) else {
+            return true;
+        };
+        let column = ((position.x - geometry.origin.x) / geometry.cell_width).max(0.);
+        let target = if point.line.0 > last.line {
+            cells.len()
+        } else if point.line.0 == first.line && column < first.column as f32 {
+            0
+        } else {
+            click_target(&cells, point.line.0, column).unwrap_or(cells.len())
+        };
+        let (anchor, head) = match edit_press.mode {
+            EditDragMode::Char => (edit_press.anchor.start, target),
+            EditDragMode::Word => {
+                let ix = if target < edit_press.anchor.start {
+                    target
                 } else {
-                    1
-                },
-            })
-            .collect();
-        let app_cursor = term.mode().contains(TermMode::APP_CURSOR);
-        drop(term);
-
-        let Some(target) = click_target(&cells, grid_line, column) else {
-            return;
+                    target.saturating_sub(1)
+                };
+                let span = word_span_at(&edit_press.buffer, ix);
+                if span.start < edit_press.anchor.start {
+                    (edit_press.anchor.end, span.start)
+                } else {
+                    (edit_press.anchor.start, span.end)
+                }
+            }
         };
-        let delta = target as isize - edit.cursor.min(cells.len()) as isize;
-        if delta == 0 {
-            return;
+        let next_sel = LineSelection::new(edit_press.buffer.clone(), anchor, head);
+        let cur_head = self
+            .active_line_selection(cx)
+            .map(|s| s.head)
+            .or_else(|| self.current_edit(cx).map(|e| e.cursor));
+        if next_sel != self.line_selection || cur_head != Some(head) {
+            self.line_selection = next_sel;
+            self.set_edit_cursor(&edit_press.buffer, head, cx);
+            cx.notify();
         }
-        let arrow = match (delta > 0, app_cursor) {
-            (true, true) => "\x1bOC",
-            (true, false) => "\x1b[C",
-            (false, true) => "\x1bOD",
-            (false, false) => "\x1b[D",
-        };
-        let bytes = arrow.repeat(delta.unsigned_abs()).into_bytes();
-        self.terminal.update(cx, |t, cx| t.input(bytes, cx));
+        true
     }
 
     pub(super) fn scroll_wheel(

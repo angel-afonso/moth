@@ -28,6 +28,7 @@ pub fn to_esc_str(
             "left" if only_cmd => Some("\x01"),
             "right" if only_cmd => Some("\x05"),
             "backspace" if only_cmd => Some("\x15"),
+            "delete" if only_cmd => Some("\x0b"),
             _ => None,
         };
         if let Some(s) = line_edit {
@@ -163,6 +164,7 @@ mod tests {
             esc("cmd-backspace", TermMode::NONE).as_deref(),
             Some("\x15")
         );
+        assert_eq!(esc("cmd-delete", TermMode::NONE).as_deref(), Some("\x0b"));
         // In vim and other full-screen apps, the standard sequences.
         assert_eq!(
             esc("alt-left", TermMode::ALT_SCREEN).as_deref(),
