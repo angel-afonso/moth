@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/angel-afonso/moth/compare/v0.6.0...v0.7.0) - 2026-12-10
+
+### Added
+
+- add SSH agent mode, multiline prompt input, bottom-up find, and git status popover
+- *(terminal)* add editor-style prompt editing, viewport clipping, and piped script TTY fix
+
+### Fixed
+
+- *(ssh)* emit end sentinel on syntax errors in POSIX dash
+- *(input)* clip and horizontally scroll overflowing text in TextInput
+
 ## [0.6.0](https://github.com/angel-afonso/moth/compare/v0.5.0...v0.6.0) - 2026-11-13
 
 ### Added
