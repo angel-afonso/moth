@@ -21,10 +21,11 @@ use agent_client_protocol::{
             CancelNotification, ContentBlock, ContentChunk, Implementation, InitializeRequest,
             McpServer, NewSessionRequest, PermissionOption, PermissionOptionId,
             RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-            SelectedPermissionOutcome, SessionConfigOption, SessionConfigOptionCategory,
-            SessionConfigOptionValue, SessionId, SessionModeState, SessionNotification,
-            SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason,
-            ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
+            SelectedPermissionOutcome, SessionConfigId, SessionConfigOption,
+            SessionConfigOptionCategory, SessionConfigOptionValue, SessionConfigValueId, SessionId,
+            SessionModeState, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
+            SetSessionModeRequest, StopReason, ToolCall, ToolCallContent, ToolCallStatus,
+            ToolCallUpdate, ToolKind,
         },
     },
     util::MatchDispatch,
@@ -38,14 +39,90 @@ use futures::{
     future::{self, Either},
 };
 
-use crate::agent::{self, AgentCommand};
+use crate::{
+    agent::{self, AgentCommand},
+    state::AgentModelSelection,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionItem {
+    pub value: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectOption {
+    pub id: String,
+    pub name: String,
+    pub current: String,
+    pub items: Vec<OptionItem>,
+}
+
+impl SelectOption {
+    pub fn current_name(&self) -> &str {
+        self.items
+            .iter()
+            .find(|item| item.value == self.current)
+            .map_or(self.current.as_str(), |item| item.name.as_str())
+    }
+
+    pub fn find(&self, query: &str) -> Option<&OptionItem> {
+        let query = query.trim();
+        self.items.iter().find(|item| {
+            item.value.eq_ignore_ascii_case(query) || item.name.eq_ignore_ascii_case(query)
+        })
+    }
+}
+
+/// Selectable model and reasoning effort advertised by the active ACP session.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionOptions {
+    pub model: Option<SelectOption>,
+    pub effort: Option<SelectOption>,
+}
+
+impl SessionOptions {
+    pub fn from_acp(options: &[SessionConfigOption]) -> Self {
+        Self {
+            model: agent::model_option(options).and_then(to_select_option),
+            effort: agent::effort_option(options).and_then(to_select_option),
+        }
+    }
+}
+
+fn to_select_option(option: &SessionConfigOption) -> Option<SelectOption> {
+    let select = agent::as_select(option)?;
+    let items: Vec<OptionItem> = agent::values(select)
+        .into_iter()
+        .map(|v| OptionItem {
+            value: v.value.0.to_string(),
+            name: v.name.clone(),
+            description: v.description.clone(),
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some(SelectOption {
+        id: option.id.0.to_string(),
+        name: option.name.clone(),
+        current: select.current_value.0.to_string(),
+        items,
+    })
+}
 
 /// What the panel hears from the conversation, in order.
 pub enum Event {
     /// The session is open, in the mode named (`None`: the agent has none that asks first).
     Ready {
         mode: Option<String>,
+        options: SessionOptions,
     },
+    /// Updated model / reasoning effort options after a selection change.
+    Options(SessionOptions),
+    /// A requested model or effort change failed.
+    OptionError(String),
     Text(String),
     /// A tool call, new or changed: merge by `id`.
     Tool(ToolUpdate),
@@ -292,8 +369,13 @@ fn count_changes(old: &str, new: &str) -> (usize, usize) {
 
 /// A conversation: dropping it stops the agent.
 pub struct Conversation {
-    turns: UnboundedSender<Turn>,
+    commands: UnboundedSender<SessionCommand>,
     _ssh_bridge: Option<ssh_bridge::SshBridgeServer>,
+}
+
+enum SessionCommand {
+    Turn(Turn),
+    SetOption { config_id: String, value_id: String },
 }
 
 struct Turn {
@@ -314,8 +396,9 @@ impl Conversation {
         command: &AgentCommand,
         search_path: String,
         cwd: PathBuf,
+        initial: AgentModelSelection,
     ) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
-        Self::start_with_mcp(command, search_path, cwd, Vec::new(), None)
+        Self::start_with_mcp(command, search_path, cwd, Vec::new(), None, initial)
     }
 
     /// Starts `command` for an SSH session: the ACP session runs in an empty scratch folder
@@ -325,11 +408,12 @@ impl Conversation {
         search_path: String,
         cwd: PathBuf,
         host: &str,
+        initial: AgentModelSelection,
     ) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
         let (events, events_rx) = unbounded();
         let bridge = ssh_bridge::SshBridgeServer::start(events.clone())?;
         let mcp_server = bridge.mcp_server(host)?;
-        let (turns, turns_rx) = unbounded();
+        let (commands, commands_rx) = unbounded();
         let command = agent::quiet(command);
         let mcp_servers = vec![mcp_server];
         thread::Builder::new()
@@ -340,13 +424,14 @@ impl Conversation {
                     search_path,
                     cwd,
                     mcp_servers,
-                    turns_rx,
+                    initial,
+                    commands_rx,
                     events,
                 ))
             })?;
         Ok((
             Self {
-                turns,
+                commands,
                 _ssh_bridge: Some(bridge),
             },
             events_rx,
@@ -359,8 +444,9 @@ impl Conversation {
         cwd: PathBuf,
         mcp_servers: Vec<McpServer>,
         ssh_bridge: Option<ssh_bridge::SshBridgeServer>,
+        initial: AgentModelSelection,
     ) -> std::io::Result<(Self, UnboundedReceiver<Event>)> {
-        let (turns, turns_rx) = unbounded();
+        let (commands, commands_rx) = unbounded();
         let (events, events_rx) = unbounded();
         let command = agent::quiet(command);
         thread::Builder::new()
@@ -371,13 +457,14 @@ impl Conversation {
                     search_path,
                     cwd,
                     mcp_servers,
-                    turns_rx,
+                    initial,
+                    commands_rx,
                     events,
                 ))
             })?;
         Ok((
             Self {
-                turns,
+                commands,
                 _ssh_bridge: ssh_bridge,
             },
             events_rx,
@@ -387,8 +474,20 @@ impl Conversation {
     /// Sends what the user wrote; `None` if the agent is gone.
     pub fn send(&self, text: String) -> Option<TurnHandle> {
         let (cancel_tx, cancel) = oneshot::channel();
-        self.turns.unbounded_send(Turn { text, cancel }).ok()?;
+        self.commands
+            .unbounded_send(SessionCommand::Turn(Turn { text, cancel }))
+            .ok()?;
         Some(TurnHandle { _cancel: cancel_tx })
+    }
+
+    /// Switches a session config option (model or reasoning effort) live between turns.
+    pub fn set_option(&self, config_id: String, value_id: String) -> bool {
+        self.commands
+            .unbounded_send(SessionCommand::SetOption {
+                config_id,
+                value_id,
+            })
+            .is_ok()
     }
 }
 
@@ -397,7 +496,8 @@ async fn run(
     search_path: String,
     cwd: PathBuf,
     mcp_servers: Vec<McpServer>,
-    mut turns: UnboundedReceiver<Turn>,
+    initial: AgentModelSelection,
+    mut commands: UnboundedReceiver<SessionCommand>,
     events: UnboundedSender<Event>,
 ) {
     let mut config = AcpAgentConfig::new(&command.program)
@@ -427,19 +527,65 @@ async fn run(
                     .block_task()
                     .run_until(async |mut session| {
                         let session_id = session.session_id().clone();
+                        let mut config_options =
+                            session.config_options().unwrap_or_default().to_vec();
                         let mode = ask_first(
                             session.connection(),
                             &session_id,
-                            session.config_options().unwrap_or_default(),
+                            &mut config_options,
                             session.modes(),
                         )
                         .await;
-                        events.unbounded_send(Event::Ready { mode }).ok();
-                        while let Some(turn) = turns.next().await {
-                            let ended = run_turn(&mut session, turn, &events)
-                                .await
-                                .map_err(|why| agent::explain(&command.name, why));
-                            events.unbounded_send(Event::TurnEnded(ended)).ok();
+                        apply_initial_selection(
+                            session.connection(),
+                            &session_id,
+                            &mut config_options,
+                            &initial,
+                        )
+                        .await;
+                        let options = SessionOptions::from_acp(&config_options);
+                        events.unbounded_send(Event::Ready { mode, options }).ok();
+                        while let Some(cmd) = commands.next().await {
+                            match cmd {
+                                SessionCommand::Turn(turn) => {
+                                    let ended = run_turn(&mut session, turn, &events)
+                                        .await
+                                        .map_err(|why| agent::explain(&command.name, why));
+                                    events.unbounded_send(Event::TurnEnded(ended)).ok();
+                                }
+                                SessionCommand::SetOption {
+                                    config_id,
+                                    value_id,
+                                } => {
+                                    let request = SetSessionConfigOptionRequest::new(
+                                        session_id.clone(),
+                                        SessionConfigId::new(config_id),
+                                        SessionConfigOptionValue::value_id(
+                                            SessionConfigValueId::new(value_id),
+                                        ),
+                                    );
+                                    match session
+                                        .connection()
+                                        .send_request(request)
+                                        .block_task()
+                                        .await
+                                    {
+                                        Ok(response) => {
+                                            config_options = response.config_options;
+                                            events
+                                                .unbounded_send(Event::Options(
+                                                    SessionOptions::from_acp(&config_options),
+                                                ))
+                                                .ok();
+                                        }
+                                        Err(err) => {
+                                            let why =
+                                                agent::explain(&command.name, agent::message(&err));
+                                            events.unbounded_send(Event::OptionError(why)).ok();
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Ok(())
                     })
@@ -457,6 +603,46 @@ async fn run(
     events.unbounded_send(Event::Stopped(why)).ok();
 }
 
+/// Applies the user's saved/configured model and reasoning effort when opening a session.
+/// Unknown saved values are ignored so an outdated preference never blocks the session.
+async fn apply_initial_selection(
+    connection: &ConnectionTo<Agent>,
+    session: &SessionId,
+    options: &mut Vec<SessionConfigOption>,
+    initial: &AgentModelSelection,
+) {
+    if let Some(want) = initial.model.as_deref().filter(|v| !v.trim().is_empty())
+        && let Some(opt) = SessionOptions::from_acp(options).model
+        && let Some(item) = opt.find(want)
+        && item.value != opt.current
+    {
+        let request = SetSessionConfigOptionRequest::new(
+            session.clone(),
+            SessionConfigId::new(opt.id.clone()),
+            SessionConfigOptionValue::value_id(SessionConfigValueId::new(item.value.clone())),
+        );
+        match connection.send_request(request).block_task().await {
+            Ok(response) => *options = response.config_options,
+            Err(err) => crate::log::error(format!("agent mode: couldn't set model: {err}")),
+        }
+    }
+    if let Some(want) = initial.effort.as_deref().filter(|v| !v.trim().is_empty())
+        && let Some(opt) = SessionOptions::from_acp(options).effort
+        && let Some(item) = opt.find(want)
+        && item.value != opt.current
+    {
+        let request = SetSessionConfigOptionRequest::new(
+            session.clone(),
+            SessionConfigId::new(opt.id.clone()),
+            SessionConfigOptionValue::value_id(SessionConfigValueId::new(item.value.clone())),
+        );
+        match connection.send_request(request).block_task().await {
+            Ok(response) => *options = response.config_options,
+            Err(err) => crate::log::error(format!("agent mode: couldn't set effort: {err}")),
+        }
+    }
+}
+
 /// Mode ids that make the agent ask before changing anything, most careful first: Codex's
 /// read-only sandbox, then Claude's and Gemini's default.
 const ASKING_MODES: &[&str] = &["read-only", "default", "manual", "ask"];
@@ -466,7 +652,7 @@ const ASKING_MODES: &[&str] = &["read-only", "default", "manual", "ask"];
 async fn ask_first(
     connection: &ConnectionTo<Agent>,
     session: &SessionId,
-    options: &[SessionConfigOption],
+    options: &mut Vec<SessionConfigOption>,
     modes: Option<&SessionModeState>,
 ) -> Option<String> {
     let rank = |id: &str| {
@@ -475,31 +661,40 @@ async fn ask_first(
             .position(|mode| mode.eq_ignore_ascii_case(id))
     };
     // As a config option (both adapters announce it this way)…
-    if let Some(option) = options
+    if let Some((config_id, value_id, value_name, already)) = options
         .iter()
         .find(|o| o.category == Some(SessionConfigOptionCategory::Mode))
-        && let Some(select) = agent::as_select(option)
+        .and_then(|option| {
+            let select = agent::as_select(option)?;
+            let values = agent::values(select);
+            let value = values
+                .iter()
+                .filter_map(|v| rank(&v.value.0).map(|r| (r, v)))
+                .min_by_key(|(r, _)| *r)
+                .map(|(_, v)| *v)?;
+            Some((
+                option.id.clone(),
+                value.value.clone(),
+                value.name.clone(),
+                select.current_value == value.value,
+            ))
+        })
     {
-        let values = agent::values(select);
-        if let Some(value) = values
-            .iter()
-            .filter_map(|v| rank(&v.value.0).map(|r| (r, v)))
-            .min_by_key(|(r, _)| *r)
-            .map(|(_, v)| v)
-        {
-            if select.current_value != value.value {
-                let request = SetSessionConfigOptionRequest::new(
-                    session.clone(),
-                    option.id.clone(),
-                    SessionConfigOptionValue::value_id(value.value.clone()),
-                );
-                if let Err(err) = connection.send_request(request).block_task().await {
+        if !already {
+            let request = SetSessionConfigOptionRequest::new(
+                session.clone(),
+                config_id,
+                SessionConfigOptionValue::value_id(value_id),
+            );
+            match connection.send_request(request).block_task().await {
+                Ok(response) => *options = response.config_options,
+                Err(err) => {
                     crate::log::error(format!("agent mode: couldn't set the mode: {err}"));
                     return None;
                 }
             }
-            return Some(value.name.clone());
         }
+        return Some(value_name);
     }
     // …or as a session mode.
     let modes = modes?;
@@ -631,6 +826,9 @@ fn forward(update: SessionUpdate, events: &UnboundedSender<Event>) {
         }) => Event::Text(text.text),
         SessionUpdate::ToolCall(call) => Event::Tool(ToolUpdate::from_call(&call)),
         SessionUpdate::ToolCallUpdate(call) => Event::Tool(ToolUpdate::from_update(&call)),
+        SessionUpdate::ConfigOptionUpdate(update) => {
+            Event::Options(SessionOptions::from_acp(&update.config_options))
+        }
         _ => return,
     };
     events.unbounded_send(event).ok();
@@ -710,5 +908,50 @@ mod tests {
             mcp.command.as_deref(),
             Some("systemctl status rabbitmq-server")
         );
+    }
+
+    #[test]
+    fn extracts_model_and_effort_options_from_acp() {
+        let options: Vec<SessionConfigOption> = serde_json::from_str(
+            r#"[
+                {
+                    "id": "model",
+                    "name": "Model",
+                    "category": "model",
+                    "type": "select",
+                    "currentValue": "gpt-5.3-codex",
+                    "options": [
+                        {"value": "gpt-5.3-codex", "name": "GPT-5.3 Codex", "description": "Default coding model"},
+                        {"value": "gpt-5.4", "name": "GPT-5.4", "description": "Frontier model"}
+                    ]
+                },
+                {
+                    "id": "reasoning_effort",
+                    "name": "Reasoning Effort",
+                    "category": "thought_level",
+                    "type": "select",
+                    "currentValue": "medium",
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "medium", "name": "Medium"},
+                        {"value": "high", "name": "High"}
+                    ]
+                }
+            ]"#,
+        )
+        .unwrap();
+        let parsed = SessionOptions::from_acp(&options);
+        let model = parsed.model.unwrap();
+        assert_eq!(model.id, "model");
+        assert_eq!(model.current, "gpt-5.3-codex");
+        assert_eq!(model.current_name(), "GPT-5.3 Codex");
+        assert_eq!(model.items.len(), 2);
+        assert_eq!(model.find("gpt-5.4").unwrap().name, "GPT-5.4");
+        assert_eq!(model.find("GPT-5.3 CODEX").unwrap().value, "gpt-5.3-codex");
+
+        let effort = parsed.effort.unwrap();
+        assert_eq!(effort.id, "reasoning_effort");
+        assert_eq!(effort.current_name(), "Medium");
+        assert_eq!(effort.items.len(), 3);
     }
 }

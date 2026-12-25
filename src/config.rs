@@ -50,6 +50,10 @@ pub struct AgentModeSettings {
     pub allow: Vec<String>,
     /// Always ask, with a warning, even if they only read.
     pub deny: Vec<String>,
+    /// Default model id or name for Agent Mode; overridden once chosen in the UI selector.
+    pub model: Option<String>,
+    /// Default reasoning effort for Agent Mode; overridden once chosen in the UI selector.
+    pub effort: Option<String>,
 }
 
 /// How the agent answers. By default its lightest model, without reasoning where the agent
@@ -288,12 +292,15 @@ mod tests {
 
         assert!(!config.agent_options.reasoning());
         assert_eq!(config.agent_mode, AgentModeSettings::default());
-        let agent_mode =
-            parse(r#"{"agent_mode": {"allow": ["cargo test"], "deny": ["git push"]}}"#)
-                .unwrap()
-                .agent_mode;
+        let agent_mode = parse(
+            r#"{"agent_mode": {"allow": ["cargo test"], "deny": ["git push"], "model": "gpt-5.4", "effort": "medium"}}"#,
+        )
+        .unwrap()
+        .agent_mode;
         assert_eq!(agent_mode.allow, ["cargo test"]);
         assert_eq!(agent_mode.deny, ["git push"]);
+        assert_eq!(agent_mode.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(agent_mode.effort.as_deref(), Some("medium"));
         assert!(parse(r#"{"agent_mode": {"alow": []}}"#).is_err());
         let options = parse(
             r#"{"agent_options": {"model": "sonnet", "reasoning": true, "effort": "medium", "fast": "on", "verbose": false}}"#,
