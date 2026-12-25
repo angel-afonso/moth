@@ -140,7 +140,17 @@ fn block_decorations(
     let selected = selected.and_then(|anchor| anchor.resolve(term));
     let row_y = |line: Line| origin.y + line_height * (line.0 + display_offset) as f32;
     let mut quads = Vec::new();
-    for block in blocks::visible_blocks(term, top, bottom) {
+    let mut visible = blocks::visible_blocks(term, top, bottom);
+    // A selected command whose prompt is above the screen: only its tail shows.
+    if let Some(line) = selected.filter(|&line| line < top)
+        && let Some(block) = blocks::visible_blocks(term, line, bottom)
+            .into_iter()
+            .find(|block| block.input == line && block.end >= top)
+    {
+        visible.retain(|block| !block.partial);
+        visible.insert(0, block);
+    }
+    for block in visible {
         let is_selected = !block.partial && Some(block.input) == selected;
         if !block.failed && !is_selected {
             continue;

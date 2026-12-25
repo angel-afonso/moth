@@ -64,7 +64,7 @@ The shortcuts below are macOS's. On Linux and Windows, where Ctrl on its own bel
 | ⌘L | Clear the screen and scrollback |
 | ⌘⇧R | Reconnect a dropped SSH session |
 | ⌘V | Paste (honors bracketed paste; replaces the selection at the prompt) |
-| ⌘C · ⌘X | Copy the selection (with no selection, the visible screen) · cut the prompt selection |
+| ⌘C · ⌘X | Copy the selection (with no selection, the same output as ⌘⇧C) · cut the prompt selection |
 | ⌘A | Select the command line (or the output when the prompt is empty) |
 | ⌘Z / ⇧⌘Z | Undo / redo on the command line |
 | Tab | Shell completion, as usual (`Doc` → `Documents/`) |
@@ -120,7 +120,8 @@ Zoom changes the text in every tab, adjusts the cell size and persists across ru
 With the zsh integration, the output is split into command blocks: a prompt, the command and what it printed.
 
 - ⌘↑ and ⌘↓ ("Go to Previous Command") step through commands: the selected one is highlighted with an accent bar and scrolled to the top of the view. Past the last one, ⌘↓ returns to the bottom; typing anything clears the selection.
-- ⌘⇧C copies the output of the selected command or, with nothing selected, of the last command ("Copy Last Command Output"). It copies only the output, without the prompt or the command.
+- ⌘⇧C copies the output of the selected command or, with nothing selected, of the last command ("Copy Last Command Output"). It copies only the output, without the prompt or the command. ⌘C does the same when no text is selected; where there are no blocks (no shell integration, or a full-screen program) it copies the visible screen, which is also "Copy Screen" in the palette.
+- Right-clicking any row of a block highlights it, and Copy Output copies what that command printed. The menu also has Copy (the selected text), Paste and Select All.
 - Commands that failed (including ⌃C) get a red bar in the left margin.
 
 To delimit blocks, the PTY scanner inserts a few invisible zero-width characters after each end of prompt (`OSC 133;B`), which alacritty stores in the cell. That way blocks follow the text when scrolling, when the window is resized or when the scrollback drops old lines. These characters are stripped when copying and never drawn. The integration also reports how many rows the prompt takes up; with themes that build the prompt at runtime (p10k), that number can come up short and the block may include the first row of the next prompt.
@@ -216,7 +217,7 @@ File paths are links too, with their line and column if the output includes them
 - the one set as `editor` in the settings, or the first one found among Zed, Cursor, VS Code, Windsurf and Sublime Text (on the shell's PATH or inside the app in `/Applications`);
 - if none is found, the system's default app for the file, without jumping to the line. Programs and scripts (an executable file, `.app`, `.command`, `.exe`, `.bat`…) are shown in the file manager instead, so a link in the output never runs anything.
 
-Right-clicking a link opens its menu: for a file, Open, Show in Finder (Show in File Explorer on Windows, Show in File Manager on Linux), Open Folder in New Tab, Copy Path and, when the output gives a line, Copy Path and Line; for a folder, Show in Finder, Open in New Tab and Copy Path; for a URL, Open Link and Copy Link. In a program that uses the mouse (vim, htop), right-click goes to the program unless Shift is held.
+Right-clicking a link adds its own entries to the menu: for a file, Open, Show in Finder (Show in File Explorer on Windows, Show in File Manager on Linux), Open Folder in New Tab, Copy Path and, when the output gives a line, Copy Path and Line; for a folder, Show in Finder, Open in New Tab and Copy Path; for a URL, Open Link and Copy Link. In a program that uses the mouse (vim, htop), right-click goes to the program unless Shift is held.
 
 Terminal editors (vim, nvim, helix, nano, micro, kak) open in a new tab. In an SSH session paths aren't links, since they're files on the server. Local `file://` hyperlinks also go to the editor; one that leads to a folder or an app bundle is shown in the file manager, and `file://` links are never handed to the system as URLs.
 
@@ -372,7 +373,7 @@ The icon artwork is `assets/branding/moth-terminal-transparent.png`. The macOS s
 - `src/process.rs`: finding programs on the PATH and starting them in the background, per platform.
 - `src/shortcuts.rs`: shortcuts written the macOS way and translated for Linux and Windows.
 - `src/terminal.rs`: PTY + `alacritty_terminal`, events to gpui.
-- `src/terminal_view.rs`: a session's view: keys, copy, zoom, command navigation and the render that puts it together. Its submodules in `src/terminal_view/`: `grid_layout.rs` (the grid painted with gpui's text system: runs, backgrounds, cursor, selection, block decorations), `pointer.rs` (mouse, selection, wheel, mouse reporting), `link_hover.rs` (links under the mouse), `link_menu.rs` (a link's right-click menu), `edit_line.rs` (where the line being typed sits, for clicks and highlighting), `completion_menu.rs` (the suggestions popup), `output_search.rs` (⌘F), `overlays.rs` (paste guard, exit banner, fix hint, agent panel) and `input_handler.rs` (IME).
+- `src/terminal_view.rs`: a session's view: keys, copy, zoom, command navigation and the render that puts it together. Its submodules in `src/terminal_view/`: `grid_layout.rs` (the grid painted with gpui's text system: runs, backgrounds, cursor, selection, block decorations), `pointer.rs` (mouse, selection, wheel, mouse reporting), `link_hover.rs` (links under the mouse), `context_menu.rs` (the right-click menu, with a link's entries), `edit_line.rs` (where the line being typed sits, for clicks and highlighting), `completion_menu.rs` (the suggestions popup), `output_search.rs` (⌘F), `overlays.rs` (paste guard, exit banner, fix hint, agent panel) and `input_handler.rs` (IME).
 - `src/shell.rs`: zsh script installation, OSC detection in the PTY, history.
 - `src/ssh.rs`: recognizes the `ssh` command, resolves it with `ssh -G` and reads `~/.ssh/config`.
 - `src/hosts.rs`: `hosts.json` rules (label, color, production).
