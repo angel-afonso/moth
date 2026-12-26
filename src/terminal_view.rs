@@ -18,11 +18,11 @@ use alacritty_terminal::{
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Entity,
-    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, InputHandler, KeyDownEvent,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollDelta, ScrollWheelEvent, ShapedLine, StrikethroughStyle, Subscription, TextAlign,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, anchored, canvas, deferred, div,
-    fill, outline, point, prelude::*, px, relative, size, transparent_black,
+    ExternalPaths, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, InputHandler,
+    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, ScrollDelta, ScrollWheelEvent, ShapedLine, StrikethroughStyle, Subscription,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, anchored, canvas,
+    deferred, div, fill, outline, point, prelude::*, px, relative, size, transparent_black,
 };
 use ui::{
     Button, ButtonCommon, ButtonSize, ButtonStyle, Clickable, Color, Disableable, HighlightedLabel,
@@ -690,6 +690,11 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(Some(-1.), cx)))
             .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.zoom(None, cx)))
             .on_action(cx.listener(Self::paste))
+            .drag_over::<ExternalPaths>({
+                let color = cx.tokens().ui.element_hover;
+                move |style, _, _, _| style.bg(color)
+            })
+            .on_drop(cx.listener(Self::drop_files))
             .on_action(cx.listener(Self::copy))
             .on_action(cx.listener(Self::copy_screen))
             .on_action(cx.listener(Self::cut))

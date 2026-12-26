@@ -8,6 +8,24 @@ impl TerminalView {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             return;
         };
+        self.paste_text(text, cx);
+    }
+
+    /// Files dropped on the terminal: their paths, ready to be used in a command.
+    pub(super) fn drop_files(
+        &mut self,
+        files: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        if files.paths().is_empty() || self.terminal.read(cx).has_exited() {
+            return;
+        }
+        self.paste_text(dropped_paths(files.paths()), cx);
+    }
+
+    fn paste_text(&mut self, text: String, cx: &mut Context<Self>) {
         let production = self
             .terminal
             .read(cx)
@@ -431,5 +449,104 @@ impl TerminalView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+/// The paths of dropped files as they're typed in a command, separated by spaces and with one
+/// at the end, ready for the next argument.
+fn dropped_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| {
+            let path = path.to_string_lossy();
+            let quoted = if cfg!(windows) {
+                quote_windows(&path)
+            } else {
+                quote_posix(&path)
+            };
+            quoted + " "
+        })
+        .collect()
+}
+
+/// With backslashes, as macOS's Terminal does and as programs such as Claude Code expect. A
+/// name with control characters goes in `$'…'` instead: a line break pasted as it is would run
+/// what comes before it.
+fn quote_posix(path: &str) -> String {
+    if path.chars().any(char::is_control) {
+        let mut out = String::from("$'");
+        for c in path.chars() {
+            match c {
+                '\'' | '\\' => out.extend(['\\', c]),
+                c if c.is_control() => {
+                    let mut utf8 = [0; 4];
+                    for byte in c.encode_utf8(&mut utf8).bytes() {
+                        out.push_str(&format!("\\{byte:03o}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        return out + "'";
+    }
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        let safe =
+            c.is_alphanumeric() || "/._-+:@%,=".contains(c) || !(c.is_ascii() || c.is_whitespace());
+        if !safe {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// In double quotes if it needs them: a name on Windows can't have any.
+fn quote_windows(path: &str) -> String {
+    let safe = |c: char| c.is_alphanumeric() || "\\/:._-+~".contains(c);
+    if path.chars().all(safe) {
+        path.to_string()
+    } else {
+        format!("\"{path}\"")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_dropped_paths() {
+        assert_eq!(quote_posix("/tmp/año_1.png"), "/tmp/año_1.png");
+        assert_eq!(
+            quote_posix("/tmp/My photo (1) $x{a}'.png"),
+            r"/tmp/My\ photo\ \(1\)\ \$x\{a\}\'.png"
+        );
+        assert_eq!(quote_posix("/tmp/a\nrm 'x'"), r"$'/tmp/a\012rm \'x\''");
+        assert_eq!(quote_windows(r"C:\a\b.txt"), r"C:\a\b.txt");
+        assert_eq!(quote_windows(r"C:\My files\b"), r#""C:\My files\b""#);
+        if !cfg!(windows) {
+            let paths = [PathBuf::from("/a b"), PathBuf::from("/c")];
+            assert_eq!(dropped_paths(&paths), r"/a\ b /c ");
+        }
+    }
+
+    /// The shells read back the very same name.
+    #[cfg(unix)]
+    #[test]
+    fn shells_read_quoted_paths_back() {
+        let path = "/tmp/a \"b\" 'c' $HOME `d` \\ !e {f,g} * ~ #h;\ni & ñ 日本 ^j";
+        for shell in ["bash", "zsh"] {
+            for path in [path, &path.replace('\n', "")] {
+                let script = format!("printf %s {}", quote_posix(path));
+                let Ok(output) = std::process::Command::new(shell)
+                    .args(["-c", &script])
+                    .output()
+                else {
+                    continue;
+                };
+                assert_eq!(String::from_utf8_lossy(&output.stdout), path, "{shell}");
+            }
+        }
     }
 }

@@ -132,7 +132,7 @@ To delimit blocks, the PTY scanner inserts a few invisible zero-width characters
 
 ## Selection and mouse
 
-Dragging selects, double-click selects a word, triple-click a line and Shift+click extends the selection; ⌘C copies it and typing clears it. When a program requests the mouse (vim, htop, lazygit, Claude Code…), clicks, drags and the scroll wheel go to it in SGR or X10 format; hold Shift to select anyway.
+Dragging selects, double-click selects a word, triple-click a line and Shift+click extends the selection; ⌘C copies it and typing clears it. Files dropped on a pane are typed as their paths, quoted for the shell. When a program requests the mouse (vim, htop, lazygit, Claude Code…), clicks, drags and the scroll wheel go to it in SGR or X10 format; hold Shift to select anyway.
 
 ## Completions
 
