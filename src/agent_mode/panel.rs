@@ -32,7 +32,8 @@ use ui::{
 };
 
 use super::{
-    Conversation, Event, FileDiff, Permission, ToolUpdate, TurnHandle,
+    Conversation, Event, FileDiff, Permission, SelectOption, SessionOptions, ToolUpdate,
+    TurnHandle,
     policy::{self, Rules, Verdict},
     ssh_bridge::{self, CaptureParser, CaptureStep, SshExecRequest, SshExecResponse},
 };
@@ -42,6 +43,7 @@ use crate::{
     components::{HostChip, Kbd},
     hosts::HostColor,
     shortcuts,
+    state::AgentModelSelection,
     terminal::{RemoteSession, Terminal},
     terminal_view::ToggleAgentMode,
     text_input::{Changed, TextInput},
@@ -172,6 +174,18 @@ enum Answer {
     Reject,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuKind {
+    Model,
+    Effort,
+}
+
+#[derive(Clone, Copy)]
+struct OptionMenu {
+    kind: MenuKind,
+    selected: usize,
+}
+
 pub struct AgentModePanel {
     terminal: Entity<Terminal>,
     focus_handle: FocusHandle,
@@ -184,6 +198,18 @@ pub struct AgentModePanel {
     remote: Option<RemoteContext>,
     /// The agent's mode, as it names it ("Read-only", "Manual").
     mode: Option<String>,
+    /// Selectable model and reasoning effort advertised by the active session.
+    options: SessionOptions,
+    /// User's chosen model and effort for this agent (persisted across sessions).
+    selection: AgentModelSelection,
+    /// True while waiting for the ACP session's initial `Ready` event.
+    loading_options: bool,
+    /// True while a live model/effort switch request is in flight.
+    switching_option: bool,
+    /// Whether the first turn's preface was already sent in the current session.
+    prefaced: bool,
+    /// Open model or reasoning effort selector popover.
+    open_menu: Option<OptionMenu>,
     entries: Vec<Entry>,
     /// The turn in progress: dropping it cancels the turn.
     turn: Option<TurnHandle>,
@@ -219,7 +245,18 @@ impl AgentModePanel {
         let input = cx.new(|cx| TextInput::new("Ask the agent to do something…", cx).multiline(6));
         let input_changed = cx.subscribe(&input, |_, _, _: &Changed, cx| cx.notify());
         input.focus_handle(cx).focus(window, cx);
-        Self {
+        let selection = match &agent {
+            Ok(cmd) => {
+                let saved = crate::state::saved_agent_model(&cmd.name);
+                let configured = &crate::config::get(cx).agent_mode;
+                AgentModelSelection {
+                    model: saved.model.or_else(|| configured.model.clone()),
+                    effort: saved.effort.or_else(|| configured.effort.clone()),
+                }
+            }
+            Err(_) => AgentModelSelection::default(),
+        };
+        let mut panel = Self {
             terminal,
             focus_handle: cx.focus_handle(),
             input,
@@ -228,6 +265,12 @@ impl AgentModePanel {
             cwd: None,
             remote: None,
             mode: None,
+            options: SessionOptions::default(),
+            selection,
+            loading_options: false,
+            switching_option: false,
+            prefaced: false,
+            open_menu: None,
             entries: Vec::new(),
             turn: None,
             remembered: Vec::new(),
@@ -241,7 +284,11 @@ impl AgentModePanel {
             scroll: ScrollHandle::new(),
             _events: None,
             _input_changed: input_changed,
+        };
+        if panel.agent.is_ok() {
+            panel.start(cx);
         }
+        panel
     }
 
     fn agent_name(&self) -> String {
@@ -290,11 +337,26 @@ impl AgentModePanel {
         self.mode = None;
         self.cwd = None;
         self.remote = None;
+        self.prefaced = false;
+        self.loading_options = false;
+        self.switching_option = false;
+        self.open_menu = None;
         self.remembered.clear();
         self.allow_edits = false;
         self.approved_remote.clear();
         self.cancel_ssh_execs("Conversation restarted.");
         self.reject_waiting();
+    }
+
+    fn current_local_cwd(&self, cx: &App) -> PathBuf {
+        self.terminal
+            .read(cx)
+            .shell()
+            .cwd
+            .clone()
+            .filter(|cwd| cwd.is_dir())
+            .or_else(crate::state::home_dir)
+            .unwrap_or_else(|| PathBuf::from("/"))
     }
 
     fn cancel_ssh_execs(&mut self, reason: &str) {
@@ -319,21 +381,31 @@ impl AgentModePanel {
             let switched =
                 current_remote.as_ref().map(|r| &r.host) != self.remote.as_ref().map(|r| &r.host);
             if switched {
+                let had_chat = self.prefaced;
                 self.reset_conversation();
-                let notice = match &current_remote {
-                    Some(remote) => format!("Switched to SSH session on {}.", remote.host),
-                    None => "SSH session ended; switched back to this computer.".to_string(),
-                };
-                self.notice(notice, false);
+                if had_chat {
+                    let notice = match &current_remote {
+                        Some(remote) => format!("Switched to SSH session on {}.", remote.host),
+                        None => "SSH session ended; switched back to this computer.".to_string(),
+                    };
+                    self.notice(notice, false);
+                }
+            } else if !self.prefaced
+                && current_remote.is_none()
+                && self.cwd.as_ref() != Some(&self.current_local_cwd(cx))
+            {
+                // The tab changed folders before the first message: reopen in the new folder.
+                self.reset_conversation();
             } else if let Some(remote) = current_remote {
                 self.remote = Some(remote);
             }
         }
-        let first = self.conversation.is_none();
-        if first && !self.start(cx) {
+        if self.conversation.is_none() && !self.start(cx) {
             cx.notify();
             return;
         }
+        self.open_menu = None;
+        let first = !self.prefaced;
         let redacted = crate::redact::redact(&request);
         let mut text = redacted.text;
         if first {
@@ -342,9 +414,11 @@ impl AgentModePanel {
         let Some(turn) = self.conversation.as_ref().and_then(|c| c.send(text)) else {
             self.notice("The agent stopped.".into(), true);
             self.conversation = None;
+            self.prefaced = false;
             cx.notify();
             return;
         };
+        self.prefaced = true;
         self.turn = Some(turn);
         self.rejected = false;
         self.entries.push(Entry::User(request));
@@ -368,19 +442,15 @@ impl AgentModePanel {
         };
         let search_path = search_path(&self.terminal, cx);
         let remote = self.active_remote(cx);
+        let initial = self.selection.clone();
         let (started, cwd, remote_ctx) = if let Some(remote) = remote {
             let scratch = agent::session_dir();
-            let res = Conversation::start_ssh(&command, search_path, scratch, &remote.host);
+            let res =
+                Conversation::start_ssh(&command, search_path, scratch, &remote.host, initial);
             (res, None, Some(remote))
         } else {
-            let shell = self.terminal.read(cx).shell();
-            let cwd = shell
-                .cwd
-                .clone()
-                .filter(|cwd| cwd.is_dir())
-                .or_else(crate::state::home_dir)
-                .unwrap_or_else(|| PathBuf::from("/"));
-            let res = Conversation::start(&command, search_path, cwd.clone());
+            let cwd = self.current_local_cwd(cx);
+            let res = Conversation::start(&command, search_path, cwd.clone(), initial);
             (res, Some(cwd), None)
         };
         let (conversation, mut events) = match started {
@@ -393,6 +463,9 @@ impl AgentModePanel {
         self.conversation = Some(conversation);
         self.cwd = cwd;
         self.remote = remote_ctx;
+        self.prefaced = false;
+        self.loading_options = true;
+        self.switching_option = false;
         self._events = Some(cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
                 let alive = this.update(cx, |this, cx| this.handle(event, cx));
@@ -463,7 +536,10 @@ so before such a step say in one sentence what it will change. Keep your message
 
     fn handle(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::Ready { mode } => {
+            Event::Ready { mode, options } => {
+                self.loading_options = false;
+                self.switching_option = false;
+                self.options = options;
                 if mode.is_none() && self.remote.is_none() {
                     self.notice(
                         format!(
@@ -474,6 +550,14 @@ so before such a step say in one sentence what it will change. Keep your message
                     );
                 }
                 self.mode = mode;
+            }
+            Event::Options(options) => {
+                self.switching_option = false;
+                self.options = options;
+            }
+            Event::OptionError(why) => {
+                self.switching_option = false;
+                self.notice(format!("Couldn't change option: {why}"), true);
             }
             Event::Text(text) => match self.entries.last_mut() {
                 Some(Entry::Agent(reply)) => reply.push_str(&text),
@@ -500,15 +584,20 @@ so before such a step say in one sentence what it will change. Keep your message
                 }
             }
             Event::Stopped(why) => {
-                let was_working = self.conversation.is_some();
+                let notify_stopped =
+                    self.conversation.is_some() && (self.prefaced || self.loading_options);
                 self.conversation = None;
                 self.turn = None;
                 self.mode = None;
                 self.remote = None;
+                self.prefaced = false;
+                self.loading_options = false;
+                self.switching_option = false;
+                self.open_menu = None;
                 self.approved_remote.clear();
                 self.cancel_ssh_execs("The agent stopped.");
                 self.reject_waiting();
-                if was_working {
+                if notify_stopped {
                     self.notice(why, true);
                 }
             }
@@ -1136,10 +1225,124 @@ so before such a step say in one sentence what it will change. Keep your message
         cx.notify();
     }
 
+    fn option_for(&self, kind: MenuKind) -> Option<&SelectOption> {
+        match kind {
+            MenuKind::Model => self.options.model.as_ref(),
+            MenuKind::Effort => self.options.effort.as_ref(),
+        }
+    }
+
+    fn toggle_menu(&mut self, kind: MenuKind, window: &mut Window, cx: &mut Context<Self>) {
+        if self.working() || self.waiting() || self.loading_options || self.switching_option {
+            return;
+        }
+        if self.open_menu.is_some_and(|menu| menu.kind == kind) {
+            self.close_menu(window, cx);
+            return;
+        }
+        let Some(select) = self.option_for(kind) else {
+            return;
+        };
+        if select.items.is_empty() {
+            return;
+        }
+        let selected = select
+            .items
+            .iter()
+            .position(|item| item.value == select.current)
+            .unwrap_or(0);
+        self.open_menu = Some(OptionMenu { kind, selected });
+        cx.notify();
+    }
+
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.open_menu.take().is_some() {
+            self.input.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn choose_option(
+        &mut self,
+        kind: MenuKind,
+        value_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        self.input.focus_handle(cx).focus(window, cx);
+        let Some((config_id, unchanged)) = self
+            .option_for(kind)
+            .map(|opt| (opt.id.clone(), opt.current == value_id))
+        else {
+            cx.notify();
+            return;
+        };
+        match kind {
+            MenuKind::Model => self.selection.model = Some(value_id.clone()),
+            MenuKind::Effort => self.selection.effort = Some(value_id.clone()),
+        }
+        if let Ok(cmd) = &self.agent {
+            crate::state::save_agent_model(&cmd.name, &self.selection);
+        }
+        if unchanged {
+            cx.notify();
+            return;
+        }
+        match kind {
+            MenuKind::Model => {
+                if let Some(opt) = &mut self.options.model {
+                    opt.current = value_id.clone();
+                }
+            }
+            MenuKind::Effort => {
+                if let Some(opt) = &mut self.options.effort {
+                    opt.current = value_id.clone();
+                }
+            }
+        }
+        if let Some(conversation) = &self.conversation
+            && conversation.set_option(config_id, value_id)
+        {
+            self.switching_option = true;
+        }
+        cx.notify();
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let keystroke = &event.keystroke;
         let m = &keystroke.modifiers;
         let plain = !(m.control || m.alt || m.shift || m.platform);
+        if let Some(mut menu) = self.open_menu {
+            let count = self.option_for(menu.kind).map_or(0, |opt| opt.items.len());
+            match keystroke.key.as_str() {
+                "up" if plain && count > 0 => {
+                    menu.selected = step_menu_selection(menu.selected, count, -1);
+                    self.open_menu = Some(menu);
+                    cx.notify();
+                }
+                "down" if plain && count > 0 => {
+                    menu.selected = step_menu_selection(menu.selected, count, 1);
+                    self.open_menu = Some(menu);
+                    cx.notify();
+                }
+                "enter" if plain => {
+                    if let Some(value) = self
+                        .option_for(menu.kind)
+                        .and_then(|opt| opt.items.get(menu.selected))
+                        .map(|item| item.value.clone())
+                    {
+                        self.choose_option(menu.kind, value, window, cx);
+                    } else {
+                        self.close_menu(window, cx);
+                    }
+                }
+                "escape" => self.close_menu(window, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
         match keystroke.key.as_str() {
             "enter" if self.waiting() && m.secondary() => self.answer(Answer::Always, window, cx),
             "enter" if self.waiting() && plain => self.answer(Answer::Allow, window, cx),
@@ -1642,6 +1845,324 @@ impl AgentModePanel {
             .children(ask)
             .into_any_element()
     }
+
+    fn render_model_bar(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let model = self.options.model.as_ref();
+        let effort = self.options.effort.as_ref().filter(|e| e.items.len() > 1);
+        if model.is_none() && effort.is_none() && !self.loading_options {
+            return None;
+        }
+        let ui = cx.tokens().ui.clone();
+        let busy =
+            self.working() || self.waiting() || self.loading_options || self.switching_option;
+        let model_open = self
+            .open_menu
+            .is_some_and(|menu| menu.kind == MenuKind::Model);
+        let effort_open = self
+            .open_menu
+            .is_some_and(|menu| menu.kind == MenuKind::Effort);
+
+        let model_pill = if let Some(model) = model {
+            let can_pick = !busy && !model.items.is_empty();
+            let label = model.current_name().to_string();
+            Some(
+                h_flex()
+                    .id("agent-mode-model-selector")
+                    .min_w_0()
+                    .max_w(px(230.))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .rounded(metrics::RADIUS_ROW)
+                    .bg(if model_open {
+                        ui.element_selected
+                    } else {
+                        ui.background
+                    })
+                    .border_1()
+                    .border_color(if model_open {
+                        tint(ui.accent, 0.55)
+                    } else {
+                        ui.border
+                    })
+                    .when(can_pick, |el| {
+                        el.cursor_pointer()
+                            .hover(|style| style.bg(ui.element_hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_menu(MenuKind::Model, window, cx)
+                            }))
+                    })
+                    .when(!can_pick, |el| el.opacity(0.6))
+                    .child(
+                        Icon::new(self.icon())
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        div().min_w_0().child(
+                            Label::new(label)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Default)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        Icon::new(if model_open {
+                            IconName::ChevronUp
+                        } else {
+                            IconName::ChevronDown
+                        })
+                        .size(IconSize::XSmall)
+                        .color(Color::Placeholder),
+                    )
+                    .into_any_element(),
+            )
+        } else if self.loading_options {
+            Some(
+                h_flex()
+                    .id("agent-mode-model-loading")
+                    .h(px(22.))
+                    .px(px(8.))
+                    .gap(px(5.))
+                    .rounded(metrics::RADIUS_ROW)
+                    .bg(ui.background)
+                    .border_1()
+                    .border_color(ui.border)
+                    .opacity(0.65)
+                    .child(
+                        Icon::new(self.icon())
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Label::new("Loading models…")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Placeholder),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
+        let effort_pill = effort.map(|effort| {
+            let can_pick = !busy;
+            let label = effort.current_name().to_string();
+            h_flex()
+                .id("agent-mode-effort-selector")
+                .flex_none()
+                .h(px(22.))
+                .px(px(8.))
+                .gap(px(4.))
+                .rounded(metrics::RADIUS_ROW)
+                .bg(if effort_open {
+                    ui.element_selected
+                } else {
+                    ui.background
+                })
+                .border_1()
+                .border_color(if effort_open {
+                    tint(ui.accent, 0.55)
+                } else {
+                    ui.border
+                })
+                .when(can_pick, |el| {
+                    el.cursor_pointer()
+                        .hover(|style| style.bg(ui.element_hover))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_menu(MenuKind::Effort, window, cx)
+                        }))
+                })
+                .when(!can_pick, |el| el.opacity(0.6))
+                .child(
+                    Icon::new(IconName::ToolThink)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .child(
+                    Icon::new(if effort_open {
+                        IconName::ChevronUp
+                    } else {
+                        IconName::ChevronDown
+                    })
+                    .size(IconSize::XSmall)
+                    .color(Color::Placeholder),
+                )
+                .into_any_element()
+        });
+
+        Some(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .children(model_pill)
+                .children(effort_pill)
+                .into_any_element(),
+        )
+    }
+
+    fn render_option_menu(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.open_menu?;
+        let select = self.option_for(menu.kind)?;
+        let ui = cx.tokens().ui.clone();
+        let accent = ui.accent;
+        let title = match menu.kind {
+            MenuKind::Model => "Model",
+            MenuKind::Effort => "Reasoning effort",
+        };
+        let kind = menu.kind;
+
+        let rows: Vec<_> = select
+            .items
+            .iter()
+            .enumerate()
+            .map(|(ix, item)| {
+                let is_highlighted = ix == menu.selected;
+                let is_active = item.value == select.current;
+                let value = item.value.clone();
+                h_flex()
+                    .id(("agent-mode-option", ix))
+                    .w_full()
+                    .gap(px(8.))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(metrics::RADIUS_ROW)
+                    .cursor_pointer()
+                    .when(is_highlighted, |el| el.bg(ui.element_selected))
+                    .when(!is_highlighted, |el| {
+                        el.hover(|style| style.bg(ui.element_hover))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_option(kind, value.clone(), window, cx)
+                    }))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(1.))
+                            .child(
+                                Label::new(item.name.clone())
+                                    .size(LabelSize::Small)
+                                    .weight(if is_active {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .color(if is_active || is_highlighted {
+                                        Color::Default
+                                    } else {
+                                        Color::Muted
+                                    })
+                                    .truncate(),
+                            )
+                            .when_some(item.description.clone(), |el, desc| {
+                                el.child(
+                                    Label::new(desc)
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Placeholder)
+                                        .truncate(),
+                                )
+                            }),
+                    )
+                    .when(is_active, |el| {
+                        el.child(
+                            Icon::new(IconName::Check)
+                                .size(IconSize::XSmall)
+                                .color(Color::Custom(accent)),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+
+        let card = v_flex()
+            .w_full()
+            .bg(ui.surface)
+            .border_1()
+            .border_color(ui.border_strong)
+            .rounded(px(10.))
+            .shadow_lg()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(8.))
+                    .border_b_1()
+                    .border_color(ui.divider)
+                    .child(
+                        Label::new(title)
+                            .size(LabelSize::Small)
+                            .weight(gpui::FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        Label::new(self.agent_name())
+                            .size(LabelSize::XSmall)
+                            .color(Color::Placeholder),
+                    )
+                    .child(div().flex_1())
+                    .child(Kbd::new("esc")),
+            )
+            .child(
+                div()
+                    .id("agent-mode-option-list")
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .child(v_flex().p(px(4.)).gap(px(2.)).children(rows)),
+            )
+            .child(
+                h_flex()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(ui.divider)
+                    .child(
+                        h_flex().gap(px(4.)).child(Kbd::new("↑↓")).child(
+                            Label::new("choose")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Placeholder),
+                        ),
+                    )
+                    .child(
+                        h_flex().gap(px(4.)).child(Kbd::new("⏎")).child(
+                            Label::new("select")
+                                .size(LabelSize::XSmall)
+                                .color(Color::Placeholder),
+                        ),
+                    ),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_end()
+                .justify_start()
+                .pb(px(6.))
+                .px(px(10.))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.close_menu(window, cx)),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+}
+
+fn step_menu_selection(current: usize, len: usize, delta: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (current as isize + delta).rem_euclid(len as isize) as usize
 }
 
 impl Render for AgentModePanel {
@@ -1781,29 +2302,39 @@ impl Render for AgentModePanel {
             .collect();
 
         let transcript = div()
-            .id("agent-mode-transcript")
+            .relative()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
             .child(
-                v_flex()
-                    .w_full()
-                    .gap(px(10.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .children(empty)
-                    .children(entries)
-                    .when(self.working() && !self.waiting(), |el| {
-                        el.child(
-                            Label::new(format!("{} is working…", self.agent_name()))
-                                .size(LabelSize::XSmall)
-                                .color(Color::Placeholder),
-                        )
-                    }),
-            );
+                div()
+                    .id("agent-mode-transcript")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(10.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .children(empty)
+                            .children(entries)
+                            .when(self.working() && !self.waiting(), |el| {
+                                el.child(
+                                    Label::new(format!("{} is working…", self.agent_name()))
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Placeholder),
+                                )
+                            }),
+                    ),
+            )
+            .children(self.render_option_menu(cx));
 
         let working = self.working();
+        let model_bar = self.render_model_bar(cx);
         let composer = v_flex()
             .gap(px(6.))
             .px(px(12.))
@@ -1821,6 +2352,7 @@ impl Render for AgentModePanel {
                     .when(working, |el| el.opacity(0.6))
                     .child(div().flex_1().min_w_0().child(self.input.clone())),
             )
+            .children(model_bar)
             .child(h_flex().gap(px(12.)).map(|el| {
                 if self.waiting() {
                     el.child(
@@ -1896,5 +2428,13 @@ mod tests {
         assert!(is_ssh_tool("Run SSH command", Some("pwd")));
         assert!(!is_ssh_tool("moth_ssh/ssh_run", None));
         assert!(!is_ssh_tool("Bash", Some("ls -la")));
+    }
+
+    #[test]
+    fn steps_option_menu_selection_with_wraparound() {
+        assert_eq!(step_menu_selection(0, 3, -1), 2);
+        assert_eq!(step_menu_selection(2, 3, 1), 0);
+        assert_eq!(step_menu_selection(1, 3, 1), 2);
+        assert_eq!(step_menu_selection(0, 0, 1), 0);
     }
 }

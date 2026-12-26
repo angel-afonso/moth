@@ -36,6 +36,7 @@ use crate::{
     hosts::{self, HostIdentity},
     palette,
     shell::{self, History, ShellEvent, ShellPty},
+    signals::{self, Notice, NoticeLimit, ProgramStatus, Signal},
     ssh::{self, ResolvedHost, SshTarget},
     state,
     tokens::TokensExt,
@@ -93,6 +94,9 @@ pub enum TerminalEvent {
         duration: Duration,
     },
     Bell,
+    /// A program has something to say: it waits for the user, it finished, or it sent a
+    /// notification.
+    Notice(Notice),
     /// The shell exited; if it was an error (see `Terminal::exit_failure`), the tab stays open.
     Exited,
 }
@@ -138,6 +142,8 @@ pub struct ShellState {
     /// `cwd` is gone, most likely because its volume was unmounted (a disk unplugged, a share
     /// dropped). When it's back, the shell goes back into it (see `Terminal::cwd_checked`).
     pub cwd_missing: Option<MissingCwd>,
+    /// What the programs in the terminal say they're doing (OSC 7501).
+    pub programs: ProgramStatus,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -241,6 +247,7 @@ pub struct Terminal {
     /// SIGUSR1 to go back into its folder.
     wakeable_pid: Option<u32>,
     pty_tap: crate::shell::PtyTap,
+    notice_limit: NoticeLimit,
     _events: Task<()>,
     _watch_cwd: Task<()>,
 }
@@ -361,6 +368,15 @@ impl TerminalBuilder {
                 while let Some(Some(event)) = incoming.next().now_or_never() {
                     batch.push(event);
                 }
+                // Programs ask about OSC 7501 and right after for something every terminal
+                // answers (`CSI c`): if that answer arrives first, there's no support. The two
+                // come through different channels, so the order has to be put back.
+                batch.sort_by_key(|event| {
+                    !matches!(
+                        event,
+                        Incoming::Shell(ShellEvent::Signal(Signal::StatusQuery))
+                    )
+                });
                 let updated = this.update(cx, |this, cx| {
                     for event in batch {
                         match event {
@@ -417,6 +433,7 @@ impl TerminalBuilder {
             exited: None,
             wakeable_pid: self.wakeable_pid,
             pty_tap: self.pty_tap,
+            notice_limit: NoticeLimit::default(),
             _events: events,
             _watch_cwd: watch_cwd,
         }
@@ -542,10 +559,12 @@ impl Terminal {
         match event {
             ShellEvent::PromptStart => {
                 self.shell.integrated = true;
+                self.shell.programs.program_ended();
                 // Files may have come and gone since the last prompt.
                 self.highlight_cache = None;
             }
             ShellEvent::PromptEnd(_) => {}
+            ShellEvent::Signal(signal) => self.handle_signal(signal, cx),
             ShellEvent::Cwd(cwd) => {
                 // Arrives on every prompt: a good time to refresh git (branch switch, commit…).
                 self.refresh_git(cwd.clone(), cx);
@@ -673,6 +692,33 @@ impl Terminal {
                 self.highlight_cache = None;
             }
         }
+    }
+
+    fn handle_signal(&mut self, signal: Signal, cx: &mut Context<Self>) {
+        let notice = match signal {
+            Signal::StatusQuery => {
+                self.write(signals::STATUS_SUPPORT.as_bytes());
+                return;
+            }
+            Signal::Notify { title, body } => Some(Notice { title, body }),
+            Signal::Status(report) => {
+                let was_blocked = self.shell.programs.is_blocked();
+                let notice = self.shell.programs.apply(report);
+                if self.shell.programs.is_blocked() != was_blocked {
+                    // The tab shows it.
+                    cx.emit(TerminalEvent::TitleChanged);
+                }
+                notice
+            }
+        };
+        if let Some(notice) = notice {
+            cx.emit(TerminalEvent::Notice(notice));
+        }
+    }
+
+    /// Whether another desktop notification from this terminal's programs can be shown now.
+    pub fn allow_notification(&mut self, is_bell: bool) -> bool {
+        self.notice_limit.allow(is_bell, Instant::now())
     }
 
     /// Reads the failed command's output from the grid and looks for a fix. The PTY scanner

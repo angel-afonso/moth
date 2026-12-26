@@ -81,7 +81,7 @@ fn command(title: &str, body: &str) -> Command {
 #[cfg(not(any(target_os = "macos", windows)))]
 fn command(title: &str, body: &str) -> Command {
     let mut command = Command::new("notify-send");
-    command.args(["--app-name=Moth", title, body]);
+    command.args(["--app-name=Moth", "--", title, body]);
     command
 }
 

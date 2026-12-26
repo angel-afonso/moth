@@ -322,7 +322,7 @@ impl Workspace {
             PickerItem::new(
                 "Actions",
                 "Copy Screen",
-                PickerAction::Dispatch(Box::new(terminal_view::Copy)),
+                PickerAction::Dispatch(Box::new(terminal_view::CopyScreen)),
             )
             .icon(IconName::Copy),
             PickerItem::new(

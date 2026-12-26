@@ -19,7 +19,11 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use gpui::{App, Global};
 use polling::{Event, PollMode, Poller};
 
-use crate::{assets::Assets, blocks::PromptMark};
+use crate::{
+    assets::Assets,
+    blocks::PromptMark,
+    signals::{self, Signal},
+};
 
 /// What the shell tells us over OSC.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +45,8 @@ pub enum ShellEvent {
     Names(String),
     /// Names of the exported variables, separated by spaces.
     Variables(String),
+    /// Not from the shell but from any program: a notification or its status.
+    Signal(Signal),
 }
 
 /// The variable that hands the integration its token (see [`parse_osc`]).
@@ -465,7 +471,9 @@ impl Read for ScanningReader {
         let token = self.token.as_deref();
         let mut marks = Vec::new();
         self.scanner.feed(&buf[..n], |payload, end| {
-            if let Some(event) = parse_osc(payload, token) {
+            let event = parse_osc(payload, token)
+                .or_else(|| signals::parse(payload).map(ShellEvent::Signal));
+            if let Some(event) = event {
                 if let ShellEvent::PromptEnd(mark) = &event {
                     marks.push((end + 1, mark.encode()));
                 }

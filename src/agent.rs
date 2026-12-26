@@ -635,14 +635,14 @@ fn choose(
     }
 }
 
-fn model_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
+pub fn model_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
     options.iter().find(|o| {
         o.category == Some(SessionConfigOptionCategory::Model)
             || (o.category.is_none() && o.id.0.as_ref() == "model")
     })
 }
 
-fn effort_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
+pub fn effort_option(options: &[SessionConfigOption]) -> Option<&SessionConfigOption> {
     options.iter().find(|o| {
         o.category == Some(SessionConfigOptionCategory::ThoughtLevel)
             || (o.category.is_none()

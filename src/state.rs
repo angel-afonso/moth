@@ -1,6 +1,11 @@
 //! State that persists across runs: the last folder, recent folders and the theme.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
 
 /// The user's home folder (`HOME`, or the profile folder on Windows).
 pub fn home_dir() -> Option<PathBuf> {
@@ -262,6 +267,56 @@ pub fn save_closed_dirs(dirs: &[PathBuf]) {
     }
 }
 
+/// Model and reasoning effort chosen in Agent Mode, stored per agent name.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentModelSelection {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+pub fn saved_agent_model(agent: &str) -> AgentModelSelection {
+    state_dir()
+        .map(|dir| read_agent_model(&dir, agent))
+        .unwrap_or_default()
+}
+
+pub fn save_agent_model(agent: &str, selection: &AgentModelSelection) {
+    let Some(dir) = state_dir() else {
+        return;
+    };
+    if let Err(err) = write_agent_model(&dir, agent, selection) {
+        crate::log::error(format!("couldn't save the agent model: {err}"));
+    }
+}
+
+fn read_agent_models(dir: &Path) -> BTreeMap<String, AgentModelSelection> {
+    std::fs::read(dir.join("agent_mode_models.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn read_agent_model(dir: &Path, agent: &str) -> AgentModelSelection {
+    read_agent_models(dir)
+        .remove(&agent.to_lowercase())
+        .unwrap_or_default()
+}
+
+fn write_agent_model(
+    dir: &Path,
+    agent: &str,
+    selection: &AgentModelSelection,
+) -> anyhow::Result<()> {
+    let mut map = read_agent_models(dir);
+    map.insert(agent.to_lowercase(), selection.clone());
+    write_atomic(
+        &dir.join("agent_mode_models.json"),
+        &serde_json::to_vec_pretty(&map)?,
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +368,32 @@ mod tests {
         write_recent(&dir, &b).unwrap();
         write_recent(&dir, &a).unwrap();
         assert_eq!(read_recent(&dir), vec![a, b]);
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn saves_agent_model_per_agent() {
+        let dir = std::env::temp_dir().join(format!("moth-agent-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let codex = AgentModelSelection {
+            model: Some("gpt-5.4".into()),
+            effort: Some("medium".into()),
+        };
+        let claude = AgentModelSelection {
+            model: Some("sonnet".into()),
+            effort: None,
+        };
+        write_agent_model(&dir, "Codex", &codex).unwrap();
+        write_agent_model(&dir, "Claude", &claude).unwrap();
+
+        assert_eq!(read_agent_model(&dir, "codex"), codex);
+        assert_eq!(read_agent_model(&dir, "claude"), claude);
+        assert_eq!(
+            read_agent_model(&dir, "gemini"),
+            AgentModelSelection::default()
+        );
 
         std::fs::remove_dir_all(dir).ok();
     }

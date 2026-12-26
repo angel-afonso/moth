@@ -25,7 +25,9 @@ use crate::{
     hosts::{self, RulesSource},
     panes::{Axis, Direction, PaneTree},
     picker::{self, Picker, PickerAction, PickerConfig, PickerEvent, PickerItem},
-    session, shell, shortcuts, ssh, state,
+    session, shell, shortcuts,
+    signals::Notice,
+    ssh, state,
     terminal::{ShellState, Terminal, TerminalBuilder, TerminalEvent},
     terminal_view::{self, TerminalView},
     theme::{self, Themes},
@@ -217,7 +219,8 @@ struct TabEntry {
     active_pane: EntityId,
     /// The active pane fills the whole tab (⌘⇧⏎).
     zoomed: bool,
-    /// The session rang the bell while it wasn't visible.
+    /// Something happened in it (the bell, a program's notice, a long command that ended)
+    /// while it wasn't in view.
     needs_attention: bool,
 }
 
@@ -296,6 +299,14 @@ impl Workspace {
                         this.command_notice = Some(error.to_string());
                     }
                     cx.refresh_windows();
+                }
+                // Whatever happened in the tab on screen while the app was in the background
+                // is in view now.
+                let active = this.active;
+                if let Some(tab) = this.tabs.get_mut(active)
+                    && std::mem::take(&mut tab.needs_attention)
+                {
+                    cx.notify();
                 }
                 this.refresh_active_git(cx);
                 this.refresh_git_popover(cx);
@@ -652,10 +663,14 @@ impl Workspace {
         match event {
             TerminalEvent::TitleChanged => cx.notify(),
             TerminalEvent::Bell => {
-                if ix != self.active {
-                    self.tabs[ix].needs_attention = true;
-                    cx.notify();
-                }
+                let notice = Notice {
+                    title: None,
+                    body: "Rang the bell".into(),
+                };
+                self.program_notice(ix, terminal, &notice, true, window, cx);
+            }
+            TerminalEvent::Notice(notice) => {
+                self.program_notice(ix, terminal, notice, false, window, cx);
             }
             TerminalEvent::CommandFinished {
                 command,
@@ -699,6 +714,46 @@ impl Workspace {
                 }
             }
         }
+    }
+
+    /// A program rang the bell, sent a notification or says it waits for the user. If the user
+    /// isn't looking at its tab, the tab is flagged; with the app in the background, there's a
+    /// desktop notification too.
+    fn program_notice(
+        &mut self,
+        ix: usize,
+        terminal: &Entity<Terminal>,
+        notice: &Notice,
+        is_bell: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let in_background = !window.is_window_active();
+        if ix == self.active && !in_background {
+            return;
+        }
+        self.tabs[ix].needs_attention = true;
+        let who = notice.title.clone().unwrap_or_else(|| {
+            let running = &terminal.read(cx).shell().running;
+            match running {
+                Some(running) if !running.text.trim().is_empty() => short_command(&running.text),
+                _ => self.tab_title(ix, cx).to_string(),
+            }
+        });
+        if !is_bell {
+            self.command_notice = Some(if notice.body.is_empty() {
+                who.clone()
+            } else {
+                format!("{who} · {}", notice.body)
+            });
+        }
+        if in_background
+            && config::get(cx).notifications != Some(false)
+            && terminal.update(cx, |terminal, _| terminal.allow_notification(is_bell))
+        {
+            crate::notify::send(&who, &notice.body, cx);
+        }
+        cx.notify();
     }
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {

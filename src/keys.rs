@@ -113,6 +113,10 @@ pub fn to_esc_str(
             "delete" => Some(format!("\x1b[3;{code}~")),
             "pageup" => Some(format!("\x1b[5;{code}~")),
             "pagedown" => Some(format!("\x1b[6;{code}~")),
+            "f1" => Some(format!("\x1b[1;{code}P")),
+            "f2" => Some(format!("\x1b[1;{code}Q")),
+            "f3" => Some(format!("\x1b[1;{code}R")),
+            "f4" => Some(format!("\x1b[1;{code}S")),
             _ => None,
         };
         if let Some(s) = modified {
@@ -192,6 +196,18 @@ mod tests {
             esc("shift-right", TermMode::NONE).as_deref(),
             Some("\x1b[1;2C")
         );
+        // F1 to F4 have a form of their own, with and without modifiers.
+        assert_eq!(esc("f1", TermMode::NONE).as_deref(), Some("\x1bOP"));
+        for (key, expected) in [
+            ("shift-f1", "\x1b[1;2P"),
+            ("shift-f2", "\x1b[1;2Q"),
+            ("shift-f3", "\x1b[1;2R"),
+            ("shift-f4", "\x1b[1;2S"),
+            ("ctrl-f1", "\x1b[1;5P"),
+            ("shift-f5", "\x1b[15;2~"),
+        ] {
+            assert_eq!(esc(key, TermMode::NONE).as_deref(), Some(expected), "{key}");
+        }
     }
 
     #[test]

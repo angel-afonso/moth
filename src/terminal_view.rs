@@ -18,11 +18,11 @@ use alacritty_terminal::{
 };
 use gpui::{
     App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Entity,
-    FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, InputHandler, KeyDownEvent,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollDelta, ScrollWheelEvent, ShapedLine, StrikethroughStyle, Subscription, TextAlign,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, anchored, canvas, deferred, div,
-    fill, outline, point, prelude::*, px, relative, size, transparent_black,
+    ExternalPaths, FocusHandle, Focusable, Font, FontStyle, FontWeight, Hsla, InputHandler,
+    KeyDownEvent, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, ScrollDelta, ScrollWheelEvent, ShapedLine, StrikethroughStyle, Subscription,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, anchored, canvas,
+    deferred, div, fill, outline, point, prelude::*, px, relative, size, transparent_black,
 };
 use ui::{
     Button, ButtonCommon, ButtonSize, ButtonStyle, Clickable, Color, Disableable, HighlightedLabel,
@@ -46,17 +46,18 @@ use crate::{
 // `TerminalView`'s implementation is split by concern into these submodules; they share the
 // imports above through `use super::*`.
 mod completion_menu;
+mod context_menu;
 mod edit_line;
 mod grid_layout;
 mod input_handler;
 mod link_hover;
-mod link_menu;
 mod output_search;
 mod overlays;
 mod pointer;
 
 use self::{
     completion_menu::CompletionMenu,
+    context_menu::OpenMenu,
     edit_line::{
         LineSelection, char_cells, click_target, cursor_grid_point, locate_input, token_cells,
         word_span_at,
@@ -86,6 +87,7 @@ actions!(
         PreviousCommand,
         NextCommand,
         CopyCommandOutput,
+        CopyScreen,
         ShowCompletions,
         AskAgent,
         FixWithAgent,
@@ -141,8 +143,8 @@ pub struct TerminalView {
     selected_block: Option<blocks::Anchor>,
     /// The agent's panel (⌘I, ⌘⇧I), at the prompt.
     agent_panel: Option<(Entity<AgentPanel>, Subscription)>,
-    /// A link's right-click menu, and where it opened.
-    link_menu: Option<(Entity<ui::ContextMenu>, Point<Pixels>, Subscription)>,
+    /// The right-click menu.
+    context_menu: Option<OpenMenu>,
     /// Agent mode's conversation (⌘⇧A), beside the terminal.
     agent_mode: Option<(Entity<AgentModePanel>, Subscription)>,
     _observe: Subscription,
@@ -188,7 +190,7 @@ impl TerminalView {
             reopen_completion_on: None,
             selected_block: None,
             agent_panel: None,
-            link_menu: None,
+            context_menu: None,
             agent_mode: None,
             _observe: observe,
         }
@@ -229,6 +231,9 @@ impl TerminalView {
             Some(ix) => {
                 let block = &commands[ix];
                 self.selected_block = Some(blocks::Anchor::new(block.input, &term));
+                // ⌘C copies the block, not text selected earlier.
+                term.selection = None;
+                self.line_selection = None;
                 let start =
                     blocks::trimmed_rows(&term, block).map_or(block.start, |(start, _)| start);
                 // With the prompt on the first visible row (or as high up as possible).
@@ -244,6 +249,20 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Output of the selected command, or of the last one. `None` without commands: no shell
+    /// integration, or a full-screen program.
+    fn command_output(&self, cx: &App) -> Option<String> {
+        let term = self.terminal.read(cx).term.clone();
+        let term = term.lock();
+        let commands = blocks::commands(&term);
+        let selected = self.selected_block.and_then(|anchor| anchor.resolve(&term));
+        commands
+            .iter()
+            .find(|block| Some(block.input) == selected)
+            .or(commands.last())
+            .map(|block| blocks::output_text(&term, block))
+    }
+
     /// ⌘⇧C: copies the output of the selected command, or of the last one.
     fn copy_command_output(
         &mut self,
@@ -251,18 +270,7 @@ impl TerminalView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = {
-            let term = self.terminal.read(cx).term.clone();
-            let term = term.lock();
-            let commands = blocks::commands(&term);
-            let selected = self.selected_block.and_then(|anchor| anchor.resolve(&term));
-            commands
-                .iter()
-                .find(|block| Some(block.input) == selected)
-                .or(commands.last())
-                .map(|block| blocks::output_text(&term, block))
-        };
-        if let Some(text) = text.filter(|text| !text.is_empty()) {
+        if let Some(text) = self.command_output(cx).filter(|text| !text.is_empty()) {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
     }
@@ -399,24 +407,34 @@ impl TerminalView {
         }
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+    /// Text selected on the command line being edited, or in the output.
+    fn selected_text(&self, cx: &App) -> Option<String> {
         if let Some(sel) = self.active_line_selection(cx) {
-            cx.write_to_clipboard(ClipboardItem::new_string(sel.text()));
-            return;
+            return Some(sel.text());
         }
-        let selected = self
-            .terminal
+        self.terminal
             .read(cx)
             .term
             .lock()
             .selection_to_string()
             .map(|text| blocks::strip_marks(&text))
-            .filter(|text| !text.is_empty());
-        if let Some(text) = selected {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            return;
+            .filter(|text| !text.is_empty())
+    }
+
+    /// ⌘C: copies the selection; without one, a command's output like ⌘⇧C, or the visible screen
+    /// where there are no commands.
+    fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        match self.selected_text(cx).or_else(|| self.command_output(cx)) {
+            Some(text) if !text.is_empty() => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text))
+            }
+            // The command printed nothing: the clipboard keeps what it had.
+            Some(_) => {}
+            None => self.copy_screen(&CopyScreen, window, cx),
         }
-        // No selection yet: copy the visible screen.
+    }
+
+    fn copy_screen(&mut self, _: &CopyScreen, _: &mut Window, cx: &mut Context<Self>) {
         let text = {
             let term = self.terminal.read(cx).term.clone();
             let term = term.lock();
@@ -610,6 +628,7 @@ impl Render for TerminalView {
                     }),
                 )
                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     match event.keystroke.key.as_str() {
@@ -671,7 +690,13 @@ impl Render for TerminalView {
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| this.zoom(Some(-1.), cx)))
             .on_action(cx.listener(|this, _: &ResetZoom, _, cx| this.zoom(None, cx)))
             .on_action(cx.listener(Self::paste))
+            .drag_over::<ExternalPaths>({
+                let color = cx.tokens().ui.element_hover;
+                move |style, _, _, _| style.bg(color)
+            })
+            .on_drop(cx.listener(Self::drop_files))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::copy_screen))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::select_all))
             .on_action(cx.listener(Self::undo))
@@ -773,7 +798,7 @@ impl Render for TerminalView {
             .children(completion_menu)
             .children(fix_hint)
             .children(agent_panel)
-            .children(self.render_link_menu());
+            .children(self.render_context_menu());
         match &self.agent_mode {
             Some((panel, _)) => h_flex()
                 .size_full()

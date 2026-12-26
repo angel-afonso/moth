@@ -142,7 +142,11 @@ impl TerminalView {
         ))
     }
 
-    fn grid_point(&self, position: Point<Pixels>, term: &Term<Listener>) -> Option<AlacPoint> {
+    pub(super) fn grid_point(
+        &self,
+        position: Point<Pixels>,
+        term: &Term<Listener>,
+    ) -> Option<AlacPoint> {
         self.grid_point_side(position, term, false)
             .map(|(point, _)| point)
     }
@@ -411,17 +415,16 @@ impl TerminalView {
         }
     }
 
-    /// Right click: a link's menu, or for a program that wants the mouse, the click.
+    /// Right click: the menu, or for a program that wants the mouse, the click.
     pub(super) fn right_mouse_down(
         &mut self,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.reports_mouse(event.modifiers.shift, cx)
-            && let Some(link) = self.link_under(event.position, cx)
-        {
-            self.deploy_link_menu(&link.target, event.position, window, cx);
+        if !self.reports_mouse(event.modifiers.shift, cx) {
+            let link = self.link_under(event.position, cx).map(|link| link.target);
+            self.deploy_context_menu(link.as_ref(), event.position, window, cx);
             cx.stop_propagation();
             return;
         }

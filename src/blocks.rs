@@ -170,6 +170,16 @@ pub fn commands<T>(term: &Term<T>) -> Vec<Block> {
         .collect()
 }
 
+/// The command whose prompt, input or output is on `line`. It's `partial` if its prompt already
+/// left the scrollback; the prompt under the cursor isn't a command yet.
+pub fn command_at<T>(term: &Term<T>, line: Line) -> Option<Block> {
+    let cursor = term.grid().cursor.point.line;
+    blocks_from(term, term.topmost_line())
+        .into_iter()
+        .find(|block| (block.start..=block.end).contains(&line))
+        .filter(|block| block.input < cursor)
+}
+
 /// The block's rows without the blank lines at its edges (the one separating prompts).
 pub fn trimmed_rows<T>(term: &Term<T>, block: &Block) -> Option<(Line, Line)> {
     let blank = |line: Line| {
@@ -300,6 +310,11 @@ mod tests {
         assert_eq!(trimmed_rows(&term, &blocks[1]), Some((Line(4), Line(4))));
         // The current prompt isn't a command.
         assert_eq!(commands(&term).len(), 2);
+        // Any row of a block leads to it: its input, its output or the blank line before it.
+        for (line, block) in [(0, 0), (2, 0), (3, 1), (4, 1)] {
+            assert_eq!(command_at(&term, Line(line)).as_ref(), Some(&blocks[block]));
+        }
+        assert_eq!(command_at(&term, blocks[2].input), None);
     }
 
     #[test]
