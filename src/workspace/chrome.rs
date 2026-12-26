@@ -65,6 +65,14 @@ impl Workspace {
         }
     }
 
+    /// Whether a program in any of the tab's panes says it waits for the user.
+    fn is_blocked(&self, ix: usize, cx: &App) -> bool {
+        self.tabs[ix].panes.iter().any(|pane| {
+            let terminal = pane.view.read(cx).terminal().read(cx);
+            !terminal.has_exited() && terminal.shell().programs.is_blocked()
+        })
+    }
+
     /// Whether any pane in the tab has a running command.
     fn is_running(&self, ix: usize, cx: &App) -> bool {
         self.tabs[ix].panes.iter().any(|pane| {
@@ -79,7 +87,8 @@ impl Workspace {
     }
 
     fn render_tab(&self, ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = if self.tabs[ix].needs_attention {
+        // A program that waits for the user keeps the tab flagged until it gets its answer.
+        let state = if self.tabs[ix].needs_attention || self.is_blocked(ix, cx) {
             TabState::Attention
         } else if self.is_running(ix, cx) {
             TabState::Running

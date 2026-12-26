@@ -22,8 +22,8 @@ pub struct Config {
     pub scrollback: Option<usize>,
     /// Reopen the previous session's windows, tabs and panes (yes by default).
     pub restore_session: Option<bool>,
-    /// A desktop notification when a long command finishes while the app is in the background
-    /// (yes by default).
+    /// A desktop notification when a long command finishes, or a program needs the user, while
+    /// the app is in the background (yes by default).
     pub notifications: Option<bool>,
     /// What Tab does at the prompt: the shell's completion (default) or open the app's
     /// suggestions, which are otherwise always on ⌃Space.

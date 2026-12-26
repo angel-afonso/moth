@@ -26,6 +26,7 @@ mod redact;
 mod session;
 mod shell;
 mod shortcuts;
+mod signals;
 mod ssh;
 mod state;
 mod terminal;

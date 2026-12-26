@@ -111,6 +111,8 @@ When the shell exits with `exit` or ⌃D, the tab closes. If it's killed by a si
 
 When a command runs for at least 10 seconds and finishes in an inactive tab or while the window is in the background, the app flags the tab and shows a notice with the command, its result and duration. The notice is dismissed with its button. If the app is in the background, a desktop notification also appears with the result (✓ or ✕), the command and the duration (from the app itself on macOS, `notify-send` on Linux and a PowerShell toast on Windows); `"notifications": false` in the settings turns it off. On macOS the first one asks for permission, and Moth then has its own entry in System Settings → Notifications. A binary run outside `Moth.app`, as `cargo run` does, has no app identity and goes through `osascript`, so its notifications appear as Script Editor's. Requires the zsh integration.
 
+Programs can call you too. When one rings the bell, sends a notification (OSC 9 or OSC 777) or reports its status with [OSC 7501](https://www.superlogical.com/rex/docs/build/program-status) (Claude Code does, with nothing to set up), Moth flags its tab if you're in another one, and with the app in the background it also shows a desktop notification: that the program needs your permission, has a question, finished or failed. A tab whose program is waiting for you stays flagged until it gets its answer. This works in any shell and over SSH, and each terminal can show at most 5 of these notifications every 30 seconds. `"notifications": false` turns off these desktop notifications as well.
+
 Zoom changes the text in every tab, adjusts the cell size and persists across runs. The range is 8 to 32 points and ⌘0 resets it to 13.5 points.
 
 ⌘⇧T ("Reopen Closed Tab") brings back up to the last 20 folders of closed tabs, even after restarting the app. It opens a new shell: it doesn't restore processes or re-run SSH commands. Folders that no longer exist are skipped.
@@ -241,7 +243,7 @@ Terminal editors (vim, nvim, helix, nano, micro, kak) open in a new tab. In an S
 - `scrollback`: lines kept by each new tab (up to 100,000).
 - `restore_session`: reopen the previous session's windows, tabs and panes (on by default).
 - `shell`: the shell each new tab runs, as a command line (`zsh`, `nu`, `cmd.exe`, `wsl.exe`…); unset, `$SHELL` on macOS and Linux and PowerShell on Windows.
-- `notifications`: a desktop notification when a long command finishes while the app is in the background (on by default).
+- `notifications`: a desktop notification when a long command finishes, or a program needs you, while the app is in the background (on by default).
 - `tab_completion`: `"shell"` (default) leaves Tab to zsh's completion; `"popup"` makes Tab open the app's suggestions.
 - `check_updates`: look for new releases automatically (on by default; see [Updates](#updates)).
 - `agent`: the ACP agent for ⌘I and ⌘⇧I: `"claude"`, `"codex"`, `"gemini"`, `{"command": …, "args": […], "env": {…}}` for another one, or `false` to turn it off; unset, the first one found on the PATH (see [Fixes and the agent](#fixes-and-the-agent)).
@@ -371,6 +373,7 @@ The icon artwork is `assets/branding/moth-terminal-transparent.png`. The macOS s
 - `src/update/`: the updater with no UI: release manifest, verified downloads and in-place installs.
 - `src/updates.rs`: the app's side of updates: the schedule, the status bar, the notice and the restart.
 - `src/process.rs`: finding programs on the PATH and starting them in the background, per platform.
+- `src/signals.rs`: what programs tell the terminal: notifications (OSC 9, OSC 777) and their status (OSC 7501).
 - `src/shortcuts.rs`: shortcuts written the macOS way and translated for Linux and Windows.
 - `src/terminal.rs`: PTY + `alacritty_terminal`, events to gpui.
 - `src/terminal_view.rs`: a session's view: keys, copy, zoom, command navigation and the render that puts it together. Its submodules in `src/terminal_view/`: `grid_layout.rs` (the grid painted with gpui's text system: runs, backgrounds, cursor, selection, block decorations), `pointer.rs` (mouse, selection, wheel, mouse reporting), `link_hover.rs` (links under the mouse), `context_menu.rs` (the right-click menu, with a link's entries), `edit_line.rs` (where the line being typed sits, for clicks and highlighting), `completion_menu.rs` (the suggestions popup), `output_search.rs` (⌘F), `overlays.rs` (paste guard, exit banner, fix hint, agent panel) and `input_handler.rs` (IME).
